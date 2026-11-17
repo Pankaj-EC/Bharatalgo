@@ -1,6 +1,0 @@
-{
-  "summary":  "Architectural blueprint and implementation plan for AlgoTrade IN Pro, reverse-engineering and surpassing AlgoTest.in and Stockmock with institutional multi-leg options builder, portfolio backtesting, full adjustment rules (Wait-and-Trade, Re-entry, Trailing SL), interactive day-wise heatmap, monthly P&L matrix, and live Greeks evolution & theta decay analytics.",
-  "updatedAt":  "2026-10-27T04:10:59.026596026Z",
-  "requestFeedback":  true,
-  "userFacing":  true
-}
