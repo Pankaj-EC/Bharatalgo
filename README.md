@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # AlgoTrade IN
 
 An Indian equities and F&O strategy research portal. It combines market dashboards, strategy authoring, historical backtests, options analytics, virtual trading, and administrator data operations.
@@ -27,3 +28,6 @@ The application runs at `http://localhost:3000`. For production, serve behind HT
 ## Current limits
 
 This repository is not ready to route real-money orders. Before enabling execution, it needs per-user broker OAuth/account linking, verified broker adapters and order reconciliation, server-side signal evaluation and durable bot/position state, operational risk controls, and end-to-end broker sandbox validation. Admin Dhan credentials must remain data-only.
+=======
+# Bharatalgo
+>>>>>>> origin/main
