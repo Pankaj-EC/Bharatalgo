@@ -53,6 +53,7 @@ import { Rupee } from './Currency';
 interface BacktestViewProps {
   initialStrategy?: Strategy;
   onDeployLive?: (strat: Strategy) => void;
+  isAdmin?: boolean;
 }
 
 interface StoredFileMeta {
@@ -83,7 +84,7 @@ const PROMPT_STARTERS = [
   },
 ];
 
-export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onDeployLive }) => {
+export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onDeployLive, isAdmin = false }) => {
   const {
     addStrategy,
     runTickSimulation,
@@ -92,9 +93,27 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
     setIsUpgradeModalOpen,
   } = useTrading();
 
-  const caps = getTierCapabilities(currentUser.tier);
+  const tierCaps = getTierCapabilities(currentUser.tier);
+  const resumeDraftRef = useRef<any>(undefined);
+  if (resumeDraftRef.current === undefined) {
+    try { resumeDraftRef.current = JSON.parse(localStorage.getItem(`algotrade:${currentUser.id}:backtest-draft`) || 'null'); }
+    catch { resumeDraftRef.current = null; }
+  }
+  const resumeDraft = initialStrategy ? null : resumeDraftRef.current;
+  const savedSeedStrategy: Strategy | undefined = initialStrategy || resumeDraft?.strategy;
+  // Admin backtests may use arbitrary custom date inputs. The provider's own
+  // history/entitlement limits still apply at request time.
+  const caps = isAdmin ? {
+    ...tierCaps,
+    allowedDailyRanges: ['1y', '2y', '3y', '5y'],
+    allowTickByTickSimulation: true,
+    allowCsvExport: true,
+  } : tierCaps;
 
-  const [selectedStrategyId, setSelectedStrategyId] = useState<string>('');
+  const [selectedStrategyId, setSelectedStrategyId] = useState<string>(resumeDraft?.strategy?.id || '');
+  const [resumePending, setResumePending] = useState<boolean>(() => Boolean(resumeDraft?.resumePending));
+  const [resumeMode] = useState<'tick' | 'instant'>(() => resumeDraft?.mode === 'tick' ? 'tick' : 'instant');
+  const resumeAttemptedRef = useRef(false);
 
   // Prompt-First Hidden Parameter Window State:
   // Initially hidden unless user arrived from Strategy Studio with an explicit strategy
@@ -102,7 +121,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
     false
   );
   const [promptInput, setPromptInput] = useState<string>(
-    initialStrategy?.promptOriginal || ''
+    initialStrategy?.promptOriginal || resumeDraft?.promptInput || ''
   );
   const [isSynthesizingPrompt, setIsSynthesizingPrompt] = useState<boolean>(false);
   const [promptError, setPromptError] = useState<string | null>(null);
@@ -110,7 +129,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
   const [saveToast, setSaveToast] = useState<string | null>(null);
 
   // Editable AlgoTest-style Backtest Parameters (filled automatically on every prompt)
-  const seedStrat: Strategy | undefined = initialStrategy;
+  const seedStrat: Strategy | undefined = savedSeedStrategy;
   const [paramStrategyName, setParamStrategyName] = useState<string>(
     seedStrat?.name || 'NIFTY Algorithmic Strategy'
   );
@@ -125,7 +144,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
     seedStrat?.segment || 'FNO'
   );
   const [algoParams, setAlgoParams] = useState<AlgoBacktestParams>(() =>
-    createDefaultAlgoBacktestParams(seedStrat, computeDateRangeFromPreset('1Y'))
+    resumeDraft?.algoParams || createDefaultAlgoBacktestParams(seedStrat, computeDateRangeFromPreset('1Y'))
   );
   const [paramLegs, setParamLegs] = useState<StrategyOptionLeg[]>(
     seedStrat?.multiLegs || []
@@ -149,9 +168,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
   // Multi-timeframe simulation controls (7 canonical timeframes)
   // Backtests evaluate every completed one-minute bar; there is no user-selectable timeframe.
   const runInterval = '1m';
-  const [selectedRange, setSelectedRange] = useState<string>(
-    caps.allowedDailyRanges.includes('1y') ? '1y' : '6mo'
-  );
+  const [selectedRange, setSelectedRange] = useState<string>(resumeDraft?.selectedRange || (caps.allowedDailyRanges.includes('1y') ? '1y' : '6mo'));
   const [isLoadingData, setIsLoadingData] = useState<boolean>(false);
   const [candleCount, setCandleCount] = useState<number>(0);
   const [storageSource, setStorageSource] = useState<string>('Ready on demand');
@@ -159,7 +176,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
   const [clampNotice, setClampNotice] = useState<string | null>(null);
 
   // Simulation Mode: 'tick' (Walk-Forward) vs 'instant'
-  const [simulationMode, setSimulationMode] = useState<'tick' | 'instant'>('instant');
+  const [simulationMode, setSimulationMode] = useState<'tick' | 'instant'>(resumeDraft?.mode === 'tick' ? 'tick' : 'instant');
 
   // Sync mode & allowed window when user upgrades/downgrades active subscription package
   useEffect(() => {
@@ -341,6 +358,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
     modeOverride?: 'tick' | 'instant'
   ) => {
     if (!activeStrat) return;
+    resumeAttemptedRef.current = true;
 
     const targetMode = modeOverride || simulationMode;
     if (targetMode === 'tick' && !caps.allowTickByTickSimulation) {
@@ -349,6 +367,10 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
     }
 
     setSimulationMode(targetMode);
+    setResumePending(true);
+    try {
+      localStorage.setItem(`algotrade:${currentUser.id}:backtest-draft`, JSON.stringify({ strategy: activeStrat, promptInput, algoParams, selectedRange, mode: targetMode, resumePending: true }));
+    } catch { /* keep the in-memory backtest available when browser storage is full */ }
     setIsLoadingData(true);
     setIsPlaying(false);
 
@@ -505,8 +527,26 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
       setClampNotice(e instanceof Error ? e.message : 'Backtest failed while processing historical market data. No result was produced.');
     } finally {
       setIsLoadingData(false);
+      setResumePending(false);
     }
   };
+
+  const resumeHandlerRef = useRef<((forceAppendDelta?: boolean, modeOverride?: 'tick' | 'instant') => Promise<void>) | null>(null);
+  resumeHandlerRef.current = handleExecuteSimulation;
+  useEffect(() => {
+    if (!resumePending || isLoadingData || resumeAttemptedRef.current) return;
+    resumeAttemptedRef.current = true;
+    const timer = window.setTimeout(() => { void resumeHandlerRef.current?.(false, resumeMode); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [resumePending, isLoadingData, resumeMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(`algotrade:${currentUser.id}:backtest-draft`, JSON.stringify({
+        strategy: activeStrat, promptInput, algoParams, selectedRange, mode: simulationMode, resumePending,
+      }));
+    } catch { /* the backtest can still run for this page session */ }
+  }, [currentUser.id, activeStrat, promptInput, algoParams, selectedRange, simulationMode, resumePending]);
 
   const handleSaveCurrentStrategy = () => {
     addStrategy(activeStrat);

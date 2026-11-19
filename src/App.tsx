@@ -11,6 +11,7 @@ const InteractiveChartView = lazy(() => import('./components/InteractiveChartVie
 const QuantAnalyticsView = lazy(() => import('./components/QuantAnalyticsView').then((m) => ({ default: m.QuantAnalyticsView })));
 const InstitutionalOptionsPortal = lazy(() => import('./components/InstitutionalOptionsPortal').then((m) => ({ default: m.InstitutionalOptionsPortal })));
 const AdminView = lazy(() => import('./components/AdminView').then((m) => ({ default: m.AdminView })));
+const AdminMarketWorkspace = lazy(() => import('./components/AdminMarketWorkspace').then((m) => ({ default: m.AdminMarketWorkspace })));
 const ProfileView = lazy(() => import('./components/ProfileView').then((m) => ({ default: m.ProfileView })));
 const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
 import { SubscriptionModal } from './components/SubscriptionModal';
@@ -21,7 +22,7 @@ import { LiveDeployModal } from './components/LiveDeployModal';
 import { Strategy, AISuggestion } from './types/trading';
 import { createStrategyFromSuggestion } from './core/calculations';
 import type { LucideIcon } from 'lucide-react';
-import { Activity, BarChart3, ChartCandlestick, LayoutDashboard, Lightbulb, LineChart, LogOut, Settings2, Shield, Lock, SlidersHorizontal, UserRound, Zap } from 'lucide-react';
+import { Activity, BarChart3, ChartCandlestick, Database, LayoutDashboard, Lightbulb, LineChart, LogOut, Settings2, Shield, Lock, SlidersHorizontal, UserRound, Zap } from 'lucide-react';
 
 function resolveInitialTab(isAuth: boolean): string {
   const path = window.location.pathname.toLowerCase().replace(/\/+$/, '');
@@ -127,7 +128,7 @@ const AppContent: React.FC = () => {
 
   const isAdminAuthorized = isAuthenticated && currentUser.role === 'admin';
   const workspaceNav: Array<{ tab: string; label: string; Icon: LucideIcon }> = currentUser.role === 'admin'
-    ? [{ tab: 'admin', label: 'Overview', Icon: LayoutDashboard }, { tab: 'settings', label: 'Data & settings', Icon: Settings2 }]
+    ? [{ tab: 'admin', label: 'Overview', Icon: LayoutDashboard }, { tab: 'admin-data', label: 'Historical Data', Icon: Database }, { tab: 'admin-backtest', label: 'Backtest', Icon: BarChart3 }, { tab: 'settings', label: 'Data & settings', Icon: Settings2 }]
     : [
       { tab: 'dashboard', label: 'Trading desk', Icon: LayoutDashboard }, { tab: 'studio', label: 'Strategy builder', Icon: SlidersHorizontal },
       { tab: 'backtest', label: 'Backtests', Icon: BarChart3 }, { tab: 'options', label: 'Options chain', Icon: ChartCandlestick },
@@ -237,6 +238,12 @@ const AppContent: React.FC = () => {
                 </div>
               )
             )}
+
+            {(currentTab === 'admin-data' || currentTab === 'admin-backtest') && (
+              isAdminAuthorized
+                ? <AdminMarketWorkspace mode={currentTab === 'admin-data' ? 'download' : 'backtest'} />
+                : <div role="alert" className="mx-auto max-w-lg rounded-xl border border-amber-700/50 bg-amber-950/30 p-6 text-sm text-amber-100">Administrator credentials are required to access historical data downloads and admin backtests.</div>
+            )}
           </>
         )}
         </Suspense>
@@ -261,7 +268,7 @@ const AppContent: React.FC = () => {
       {/* Admin-Only Market Data Broker Connect Modal */}
       {isAdminAuthorized && <DataManagerModal />}
 
-      {/* Password-Protected Global Emergency Kill Switch Modal */}
+      {/* Password-Protected local paper-trading stop */}
       <KillSwitchModal />
 
       {/* Quant Elite Live Broker Deploy Conditions & Password Modal */}
@@ -281,7 +288,7 @@ const AppContent: React.FC = () => {
             <span>Indian Equities &amp; F&amp;O Algorithmic Sandboxing Platform</span>
           </div>
           <div className="text-[11px] text-slate-500 text-center sm:text-right">
-            <span>Paper trading simulation &amp; governed live broker routing. Virtual INR balances carry no real financial obligation.</span>
+            <span>Paper trading and strategy research only. This app does not place live broker orders. Virtual INR balances carry no real financial obligation.</span>
           </div>
         </div>
       </footer>

@@ -1513,7 +1513,7 @@ export const StrategyBuilderView: React.FC<StrategyBuilderProps> = ({
               <div className="text-[11px] text-slate-400 flex items-center gap-1.5 pt-1">
                 <Info className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
                 <span>
-                  The execution engine monitors tick prices for open legs in real-time. If any leg surges to ₹{adjustmentRules[0]?.triggerValue ?? 30}, all open positions are atomically squared off and immediately reconstituted at fresh ₹{multiLegs[0]?.targetPremium ?? 25} strikes.
+                  This rule is applied in backtests and paper simulations that support option legs. This app does not monitor live F&amp;O positions or send broker orders.
                 </span>
               </div>
             </div>

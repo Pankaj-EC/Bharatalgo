@@ -68,10 +68,10 @@ export const KillSwitchModal: React.FC = () => {
           </div>
           <div>
             <h2 id="kill-switch-title" className="text-base font-extrabold text-white">
-              Global Emergency Kill Switch
+              Stop Paper Trading
             </h2>
             <p className="text-xs text-rose-300 font-medium">
-              Immediate circuit-breaker protection
+              Stops paper bots in this browser
             </p>
           </div>
         </div>
@@ -79,16 +79,14 @@ export const KillSwitchModal: React.FC = () => {
         <div className="bg-rose-950/30 border border-rose-800/60 rounded-xl p-3.5 space-y-2 text-xs text-slate-200 mb-4">
           <div className="font-semibold text-rose-300 flex items-center gap-1.5">
             <ShieldAlert className="w-4 h-4 shrink-0" />
-            <span>Executing the Kill Switch immediately performs 3 irreversible actions:</span>
+            <span>This app has no connected order engine. This action only changes your local paper-trading state:</span>
           </div>
           <ul className="space-y-1.5 text-slate-300 pl-5 list-disc">
             <li>
-              Squares off all open positions (<strong className="text-white font-mono">{activeCount}</strong> active/open bot{activeCount === 1 ? '' : 's'}) at market.
+              Stops <strong className="text-white font-mono">{activeCount}</strong> active/open paper bot{activeCount === 1 ? '' : 's'} in this browser.
             </li>
-            <li>Halts the entire Algo Execution Engine until manually reset.</li>
-            <li>
-              Switches <strong className="text-white">Connection with Broker OFF</strong> and disconnects your broker API session.
-            </li>
+            <li>The stopped state is saved in this browser and remains until you resume it.</li>
+            <li>No broker orders, positions, or sessions are affected.</li>
           </ul>
         </div>
 
@@ -98,7 +96,7 @@ export const KillSwitchModal: React.FC = () => {
               htmlFor="kill-switch-password"
               className="block text-xs font-semibold text-slate-300 mb-1.5"
             >
-              Confirm Account Password to Authorize Kill Switch
+              Confirm Account Password to Stop Paper Bots
             </label>
             <div className="relative">
               <Lock className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -110,7 +108,7 @@ export const KillSwitchModal: React.FC = () => {
                   setPassword(e.target.value);
                   if (error) setError(null);
                 }}
-                placeholder="Enter execution password (default: trader123)"
+                placeholder="Enter your account password"
                 autoFocus
                 className="w-full bg-[#070A12] border border-slate-700 focus:border-rose-500 rounded-xl pl-9 pr-3 py-2.5 text-xs text-white focus:outline-none"
               />
@@ -144,7 +142,7 @@ export const KillSwitchModal: React.FC = () => {
               className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-xs font-extrabold text-white transition-colors flex items-center gap-1.5 shadow-lg"
             >
               <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>{isExecuting ? 'Squaring Off & Stopping...' : 'Confirm Kill Switch'}</span>
+              <span>{isExecuting ? 'Stopping paper bots...' : 'Stop Paper Bots'}</span>
             </button>
           </div>
         </form>

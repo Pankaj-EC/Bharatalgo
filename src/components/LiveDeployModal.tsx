@@ -160,11 +160,15 @@ export const LiveDeployModal: React.FC<LiveDeployModalProps> = ({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h2 id="live-deploy-title" className="text-base font-bold text-white">
-                Deploy Strategy Live to Broker
+                Live Deployment Unavailable
               </h2>
               <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-500/40">
                 Quant Elite Feature
               </span>
+            </div>
+
+            <div role="status" className="rounded-lg border border-amber-800 bg-amber-950/40 p-3 text-xs leading-5 text-amber-200">
+              This server has no personal broker order adapter. It cannot place live orders; use the paper trading workspace instead.
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
               Strategy: <strong className="text-slate-200">{strategy.name}</strong> · {strategy.symbol} ({strategy.segment})
@@ -439,7 +443,7 @@ export const LiveDeployModal: React.FC<LiveDeployModalProps> = ({
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter your account execution password (default: trader123)"
+                  placeholder="Enter your account password"
                   className="w-full bg-[#070A12] border border-slate-700 focus:border-emerald-500 rounded-xl pl-9 pr-3 py-2.5 text-xs text-white focus:outline-none"
                 />
               </div>
@@ -475,11 +479,11 @@ export const LiveDeployModal: React.FC<LiveDeployModalProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={isSubmitting || !isBrokerOn || !marginCheck.allowed}
+                disabled
                 className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-xs font-extrabold flex items-center gap-1.5 transition-colors"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>{isSubmitting ? 'Deploying Live...' : 'Authorize & Deploy Live'}</span>
+                <span>Live orders unavailable</span>
               </button>
             </div>
           </form>

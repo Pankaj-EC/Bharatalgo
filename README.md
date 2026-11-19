@@ -1,33 +1,29 @@
-<<<<<<< HEAD
 # AlgoTrade IN
 
-An Indian equities and F&O strategy research portal. It combines market dashboards, strategy authoring, historical backtests, options analytics, virtual trading, and administrator data operations.
+Indian equities and F&O research portal with market dashboards, strategy authoring, historical backtests, options analytics, paper trading, and administrator data tools.
 
-## Data and execution flow
+## Data flow and limits
 
-- The server reads the operator's Dhan Data API credentials from environment variables or the Admin data manager. Those credentials supply market quotes, historical candles, and option-chain data; they are not a user's execution account.
-- The browser refreshes quotes every four seconds. Historical candles are requested on demand, bounded by interval, then cached under `data/market_cache/`; rolling-option history is cached in SQLite.
-- Strategies and backtests run in the browser using fetched/cached candles. Options scenario calculations can use a real option-chain snapshot; manually entered premiums/IV remain assumptions.
-- Virtual trading state is browser-local. It is not a durable server ledger, and the current bot monitor marks some open equity positions but does not evaluate a live strategy signal loop. F&O virtual bots are not supported.
-- Live deployment is fail-closed: `/api/broker/live-deploy` rejects dispatch. There is no personal broker order adapter, so no real order can be sent. Dhan data access does not authorize a user's trading account.
-- Accounts use server-side password hashes and HttpOnly sessions. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` to bootstrap the initial administrator. New accounts are traders with the Free tier; provisioning and billing are not implemented.
+- The Express server uses operator-owned Dhan Data API credentials for quotes, candles, and option-chain snapshots. These credentials do not authorize personal broker orders.
+- Quotes and history are served by the server. Spot candles are cached in `data/market_cache/`; option history and captured option-chain snapshots are stored in SQLite under `data/`.
+- Admins can import per-contract `.txt` files or nested monthly `.zip` archives containing option OHLCV rows. Imported raw bars are retained; matching NIFTY 1-minute spot candles are used to calculate ATM offsets. Rows without a matching spot minute remain unassigned and are excluded from ATM-offset exports.
+- Strategies, paper bots, trades, and suggestions are stored in browser `localStorage`; they are browser-local and are not a durable shared ledger.
+- Live order deployment is disabled. `/api/broker/live-deploy` rejects dispatch and no personal broker adapter is installed. The kill switch affects the local paper-trading UI only.
+- Dhan's option-chain API is a live snapshot endpoint. This app can collect future snapshots, but cannot backfill historical chain data from before collection began. Historical exports combine available imported contract bars with live snapshots; missing strike/date data is not synthesized.
 
 ## Run locally
 
-Requires Node.js 22.13+ (the server uses `node:sqlite`).
+Requires Node.js 22.13+ (`node:sqlite`).
 
 ```sh
 npm install
 copy .env.example .env
-# Set at least ADMIN_EMAIL and ADMIN_PASSWORD; set Dhan data credentials to enable live data.
+# Set ADMIN_EMAIL and ADMIN_PASSWORD; configure Dhan Data API credentials to enable market data.
 npm run dev
 ```
 
-The application runs at `http://localhost:3000`. For production, serve behind HTTPS, provide persistent writable storage for `data/`, configure backups and monitoring, and use deployment-specific secrets. `npm run build` builds the browser app; `npm start` runs the server.
+Open `http://localhost:3000`. Production deployments need HTTPS, persistent writable storage for `data/`, backups, monitoring, and deployment-specific secrets. Admin credentials are provisioned from the environment on first startup.
 
-## Current limits
+## Checks
 
-This repository is not ready to route real-money orders. Before enabling execution, it needs per-user broker OAuth/account linking, verified broker adapters and order reconciliation, server-side signal evaluation and durable bot/position state, operational risk controls, and end-to-end broker sandbox validation. Admin Dhan credentials must remain data-only.
-=======
-# Bharatalgo
->>>>>>> origin/main
+`npm run build`, `npm run lint`, and `npm test` run the browser build, TypeScript check, and unit tests.

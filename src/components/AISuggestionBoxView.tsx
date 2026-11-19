@@ -103,11 +103,11 @@ export const AISuggestionBoxView: React.FC<AISuggestionBoxProps> = ({
               <Sparkles className="w-4 h-4 text-amber-400" />
               <span>AI Quantitative Suggestion Box</span>
               <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/30">
-                Confidence-Scored Setups
+                Sample Setups
               </span>
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Multi-factor algorithmic models analyzing PCR, VWAP deviations, volume surges, and price action to pitch high-probability trades.
+              Sample ideas are illustrative. Live market analysis and verified AI suggestions are not configured on this server.
             </p>
           </div>
 

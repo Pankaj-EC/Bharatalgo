@@ -82,6 +82,11 @@ function readWorkspaceValue<T>(userId: string, key: string, fallback: T): T {
   } catch { return fallback; }
 }
 
+function writeWorkspaceValue(userId: string, key: string, value: unknown) {
+  try { localStorage.setItem(`algotrade:${userId}:${key}`, JSON.stringify(value)); }
+  catch (error) { console.warn(`Could not save ${key} in browser storage.`, error); }
+}
+
 function normalizeUsers(users: UserProfile[]): UserProfile[] {
   return users.map((u) => {
     const seed = INITIAL_USERS.find((s) => s.id === u.id || s.email === u.email);
@@ -276,7 +281,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [isUpgradeModalOpen, setIsUpgradeModalOpen] = useState(false);
 
   const [algoEngineHalted, setAlgoEngineHalted] = useState<boolean>(() => {
-    return false;
+    return readWorkspaceValue('user-trader-1', 'engine-halted', false);
   });
   const [isKillSwitchModalOpen, setIsKillSwitchModalOpen] = useState<boolean>(false);
   const [lastRiskAlert, setLastRiskAlert] = useState<string | null>(null);
@@ -303,7 +308,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setPaperBots(readWorkspaceValue<PaperBot[]>(userId, 'bots', []).filter((bot) => bot.userId === userId && bot.executionMode === 'PAPER'));
     setTradeHistory(readWorkspaceValue(userId, 'trades', []));
     setAiSuggestions(readWorkspaceValue(userId, 'suggestions', INITIAL_SUGGESTIONS));
-    setAlgoEngineHalted(false);
+    setAlgoEngineHalted(readWorkspaceValue(userId, 'engine-halted', false));
   };
 
   useEffect(() => {
@@ -331,20 +336,24 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   useEffect(() => {
-    localStorage.setItem(`algotrade:${currentUserId}:strategies`, JSON.stringify(strategies));
+    writeWorkspaceValue(currentUserId, 'strategies', strategies);
   }, [currentUserId, strategies]);
 
   useEffect(() => {
-    localStorage.setItem(`algotrade:${currentUserId}:bots`, JSON.stringify(paperBots));
+    writeWorkspaceValue(currentUserId, 'bots', paperBots);
   }, [currentUserId, paperBots]);
 
   useEffect(() => {
-    localStorage.setItem(`algotrade:${currentUserId}:trades`, JSON.stringify(tradeHistory));
+    writeWorkspaceValue(currentUserId, 'trades', tradeHistory);
   }, [currentUserId, tradeHistory]);
 
   useEffect(() => {
-    localStorage.setItem(`algotrade:${currentUserId}:suggestions`, JSON.stringify(aiSuggestions));
+    writeWorkspaceValue(currentUserId, 'suggestions', aiSuggestions);
   }, [currentUserId, aiSuggestions]);
+
+  useEffect(() => {
+    writeWorkspaceValue(currentUserId, 'engine-halted', algoEngineHalted);
+  }, [currentUserId, algoEngineHalted]);
 
   // Enforce strict role security: if not authenticated, never allow admin role
   const currentUser = useMemo(() => {
@@ -1229,7 +1238,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setPaperBots((prev) => prev.map((b) => ({ ...b, status: 'stopped', activePosition: undefined })));
   };
 
-  // Rule 6: Emergency Kill Switch (Squares off all trades, stops engine, disconnects broker — requires password)
+  // Local paper-trading stop. The server has no execution engine or personal broker adapter.
   const executeGlobalKillSwitch = async (password: string) => {
     const passValid = await verifyActionPassword(password);
     if (!passValid) {
@@ -1244,20 +1253,6 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     killAllBots();
     setAlgoEngineHalted(true);
 
-    // Disconnect broker for current user cleanly
-    setAllUsers((prev) =>
-      prev.map((u) => {
-        if (u.id !== currentUser.id) return u;
-        return {
-          ...u,
-          brokerConnection: {
-            ...(u.brokerConnection || DEFAULT_BROKER_CONNECTION),
-            isConnected: false,
-          },
-        };
-      })
-    );
-
     try {
       await fetch('/api/broker/kill-switch', {
         method: 'POST',
@@ -1268,7 +1263,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       // continue cleanly
     }
 
-    const msg = `Local algo engine halted and ${activeCount} local bot state(s) stopped. No real broker positions were squared off; this server has no connected order adapter.`;
+    const msg = `${activeCount} local paper bot state(s) stopped. The stopped state is saved in this browser; no broker orders or positions were changed.`;
     setLastRiskAlert(msg);
     return { success: true, message: msg, squaredOffCount: activeCount };
   };

@@ -11,6 +11,17 @@ data/dhan_data_session.json
 data/fno_market.sqlite
 data/fno_market.sqlite-shm
 data/fno_market.sqlite-wal
+data/option_snapshots.sqlite
+data/option_snapshots.sqlite-shm
+data/option_snapshots.sqlite-wal
+data/admin_export_jobs.sqlite
+data/admin_export_jobs.sqlite-shm
+data/admin_export_jobs.sqlite-wal
+data/historical_options.sqlite
+data/historical_options.sqlite-shm
+data/historical_options.sqlite-wal
+data/option_archive_uploads/
+data/exports/
 data/auth.sqlite
 data/auth.sqlite-shm
 data/auth.sqlite-wal
