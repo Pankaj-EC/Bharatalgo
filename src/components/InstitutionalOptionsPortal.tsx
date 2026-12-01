@@ -9,9 +9,10 @@ import type { OptionStrategyLeg } from '../core/optionsAdjustmentEngine';
 import { useTrading } from '../context/TradingContext';
 import { Layers, Calendar, Activity, Play, CheckCircle2, ShieldCheck, ArrowRight, Zap, Calculator } from 'lucide-react';
 import { getOfficialNseLotSize } from '../core/calculations';
+import { buildInstitutionalOptionsStrategy } from '../core/institutionalOptionsStrategy';
 
 export const InstitutionalOptionsPortal: React.FC = () => {
-  const { instruments, deployBot, addStrategy } = useTrading();
+  const { instruments, addStrategy } = useTrading();
   const niftyInst = instruments.find((i) => i.symbol === 'NIFTY' || i.symbol === 'NIFTY 50');
   const currentSpot = niftyInst?.lastPrice || 0;
   const currentSymbol = niftyInst?.symbol.includes('BANK') ? 'BANKNIFTY' : 'NIFTY';
@@ -34,35 +35,21 @@ export const InstitutionalOptionsPortal: React.FC = () => {
     setIsBacktesting(false);
   };
 
-  const handleDeployToLive = (legs: OptionStrategyLeg[]) => {
-    // Register strategy and deploy to paper trading
-    const strategyName = legs.map((l) => `${l.action} ${l.strikeOffset} ${l.optionType}`).join(' + ');
-    const stratId = `strat-opt-${Date.now()}`;
-    const newStrategy: any = {
-      id: stratId,
-      name: strategyName,
-      assetType: 'options',
-      underlying: currentSymbol,
-      timeframe: '5m',
-      capital: 200000,
-      legs: legs.map((l) => ({
-        id: l.id,
-        action: l.action.toLowerCase(),
-        type: l.optionType.toLowerCase(),
-        strikeOffset: l.strikeOffset,
-        lots: l.lots,
-        stopLoss: l.stopLossPercent || 25,
-        takeProfit: l.takeProfitPercent || 75
-      })),
-      description: `Institutional multi-leg options strategy with Wait-and-Trade and Trailing SL rules`
-    };
-
-    addStrategy(newStrategy);
-    const res = deployBot(stratId, 200000);
-    if (res.success) {
-      setDeployNotification(`Successfully dispatched "${strategyName}" to Paper Trading Desk!`);
-      setTimeout(() => setDeployNotification(null), 5000);
+  const handleSaveStrategy = (legs: OptionStrategyLeg[]) => {
+    const result = buildInstitutionalOptionsStrategy({
+      id: `inst-${globalThis.crypto.randomUUID()}`,
+      symbol: currentSymbol,
+      legs,
+    });
+    if (!result.strategy) {
+      setBacktestError(`This setup was not saved because its behavior cannot be preserved by the shared strategy engine: ${result.errors.join(' ')}`);
+      setDeployNotification(null);
+      return;
     }
+    setBacktestError(null);
+    addStrategy(result.strategy);
+    setDeployNotification(`Saved "${result.strategy.name}" to your strategy workspace. Review it in Strategy Builder, then start it from Dashboard in paper mode.`);
+    setTimeout(() => setDeployNotification(null), 7000);
   };
 
   return (
@@ -193,7 +180,7 @@ export const InstitutionalOptionsPortal: React.FC = () => {
               lotSize={getOfficialNseLotSize(currentSymbol, 'FNO')}
               symbol={currentSymbol}
               onRunBacktest={handleRunBacktest}
-              onDeployToLive={handleDeployToLive}
+              onSaveStrategy={handleSaveStrategy}
               onOpenMarginCalculator={() => setActiveSubTab('margin')}
             />
           )}
@@ -217,7 +204,7 @@ export const InstitutionalOptionsPortal: React.FC = () => {
               currentSpot={currentSpot}
               symbol={currentSymbol}
               onApplyToBuilder={() => setActiveSubTab('builder')}
-              onDeployToLive={handleDeployToLive}
+              onSaveStrategy={handleSaveStrategy}
             />
           )}
 

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { getDataFilePath } from './dataDirectory';
 
 export type OptionSnapshotRow = {
   capturedAt: string; symbol: string; expiry: string; underlyingPrice: number;
@@ -9,17 +10,28 @@ export type OptionSnapshotRow = {
   impliedVolatility: number; delta: number; gamma: number; theta: number; vega: number;
 };
 
+const initializedDatabasePaths = new Set<string>();
+
 function openDb() {
-  const dir = path.resolve(process.cwd(), 'data'); fs.mkdirSync(dir, { recursive: true });
-  const db = new DatabaseSync(path.join(dir, 'option_snapshots.sqlite'));
-  db.exec(`CREATE TABLE IF NOT EXISTS option_snapshots (
-    captured_at TEXT NOT NULL, symbol TEXT NOT NULL, expiry TEXT NOT NULL, underlying_price REAL NOT NULL,
-    strike REAL NOT NULL, strike_offset INTEGER NOT NULL, option_type TEXT NOT NULL, security_id TEXT NOT NULL,
-    last_price REAL NOT NULL, bid REAL NOT NULL, ask REAL NOT NULL, volume REAL NOT NULL, open_interest REAL NOT NULL,
-    implied_volatility REAL NOT NULL, delta REAL NOT NULL, gamma REAL NOT NULL, theta REAL NOT NULL, vega REAL NOT NULL,
-    PRIMARY KEY(captured_at,symbol,expiry,strike,option_type));
-    CREATE TABLE IF NOT EXISTS option_snapshot_config (config_key TEXT PRIMARY KEY, config_value TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS idx_option_snapshots_date ON option_snapshots(symbol,expiry,captured_at);`);
+  const filePath = getDataFilePath('option_snapshots.sqlite');
+  const db = new DatabaseSync(filePath);
+  db.exec('PRAGMA busy_timeout=10000;');
+  if (initializedDatabasePaths.has(filePath)) return db;
+  try {
+    db.exec('PRAGMA journal_mode=WAL;');
+    db.exec(`CREATE TABLE IF NOT EXISTS option_snapshots (
+      captured_at TEXT NOT NULL, symbol TEXT NOT NULL, expiry TEXT NOT NULL, underlying_price REAL NOT NULL,
+      strike REAL NOT NULL, strike_offset INTEGER NOT NULL, option_type TEXT NOT NULL, security_id TEXT NOT NULL,
+      last_price REAL NOT NULL, bid REAL NOT NULL, ask REAL NOT NULL, volume REAL NOT NULL, open_interest REAL NOT NULL,
+      implied_volatility REAL NOT NULL, delta REAL NOT NULL, gamma REAL NOT NULL, theta REAL NOT NULL, vega REAL NOT NULL,
+      PRIMARY KEY(captured_at,symbol,expiry,strike,option_type));
+      CREATE TABLE IF NOT EXISTS option_snapshot_config (config_key TEXT PRIMARY KEY, config_value TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_option_snapshots_date ON option_snapshots(symbol,expiry,captured_at);`);
+    initializedDatabasePaths.add(filePath);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   return db;
 }
 

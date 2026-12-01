@@ -220,7 +220,7 @@ export const SubscriptionModal: React.FC = () => {
                 </li>
                 <li className="flex items-start gap-2">
                   <Check className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                  <span><strong>Real-money broker deployment</strong> (not available yet; strategies currently run in virtual mode only)</span>
+                  <span><strong>Manual live order basket</strong> (Dhan only; requires explicit setup, approval, and per-order confirmation. Automated live strategy execution is not available.)</span>
                 </li>
               </ul>
             </div>

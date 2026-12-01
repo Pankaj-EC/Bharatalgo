@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isolateTestDataDirectory } from './testDataDirectory';
 import test from 'node:test';
 import { getOptionSnapshotCollectorConfig, optionSnapshotStatus, readOptionSnapshots, saveOptionSnapshot, saveOptionSnapshotCollectorConfig, OptionSnapshotRow } from './optionSnapshotStore.ts';
 
 test('stores and retrieves an index option-chain snapshot within India-local date bounds', () => {
   const originalCwd = process.cwd();
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'algotrade-option-snapshots-'));
+  const restoreDataDirectory = isolateTestDataDirectory(tempDir);
   try {
     process.chdir(tempDir);
     const row: OptionSnapshotRow = {
@@ -26,6 +28,7 @@ test('stores and retrieves an index option-chain snapshot within India-local dat
     saveOptionSnapshotCollectorConfig({ symbol: 'NIFTY', expiry: '2026-11-26', intervalMinutes: 5, running: true, offsetBelow: 30, offsetAbove: 40 });
     assert.deepEqual(getOptionSnapshotCollectorConfig(), { symbol: 'NIFTY', expiry: '2026-11-26', intervalMinutes: 5, running: true, offsetBelow: 30, offsetAbove: 40 });
   } finally {
+    restoreDataDirectory();
     process.chdir(originalCwd);
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

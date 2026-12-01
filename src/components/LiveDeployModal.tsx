@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useTrading } from '../context/TradingContext';
 import { LiveDeployConditions, Strategy } from '../types/trading';
 import {
@@ -25,6 +25,41 @@ interface LiveDeployModalProps {
   onClose: () => void;
   onNavigateToSettings: () => void;
   onDeployedSuccess: () => void;
+}
+
+interface StrategyOrderPreview {
+  intent: { id: string; status: string; expiresAt: number };
+  previewHash: string;
+  created: boolean;
+  leg: { id: string; symbol: string; expiry: string; optionType: 'CE' | 'PE'; strike: number; action: 'BUY' | 'SELL';
+    quantity: number; quotePrice: number; bid: number; ask: number; indicativeExecutionPrice: number;
+    quoteReceivedAt: string; lastTradeAt: string | null; lastTradeTimestampAvailable: boolean };
+}
+
+interface StrategyMarginPreview {
+  requiredMargin: number;
+  availableBalance: number;
+  spanMargin: number | null;
+  exposureMargin: number | null;
+  hedgeBenefit: number | null;
+  currency: string;
+  sufficient: boolean;
+  shortfall: number;
+  positionsIncluded: boolean;
+  openOrdersIncluded: boolean;
+  calculatedAt: string;
+}
+
+interface StrategyDailyRiskPreview {
+  verified: boolean;
+  enabled: boolean;
+  maxDailyLossINR: number | null;
+  realizedPnlINR?: number;
+  unrealizedPnlINR?: number;
+  netPnlINR?: number;
+  remainingLossINR?: number | null;
+  limitReached?: boolean;
+  reason?: string;
 }
 
 export const LiveDeployModal: React.FC<LiveDeployModalProps> = ({
@@ -63,6 +98,19 @@ export const LiveDeployModal: React.FC<LiveDeployModalProps> = ({
     text: string;
   } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewMessage, setPreviewMessage] = useState<string | null>(null);
+  const [previewGroupId, setPreviewGroupId] = useState<string | null>(null);
+  const [orderPreviews, setOrderPreviews] = useState<StrategyOrderPreview[]>([]);
+  const [previewMargin, setPreviewMargin] = useState<StrategyMarginPreview | null>(null);
+  const [previewDailyRisk, setPreviewDailyRisk] = useState<StrategyDailyRiskPreview | null>(null);
+  const [previewExecutionBlockers, setPreviewExecutionBlockers] = useState<string[]>([]);
+  const [previewExecutionEligible, setPreviewExecutionEligible] = useState(false);
+  const [canResumeDispatch, setCanResumeDispatch] = useState(false);
+  const [liveControlHalted, setLiveControlHalted] = useState(true);
+  const [serverRoutingEnabled, setServerRoutingEnabled] = useState(false);
+  const [liveControlPhrase, setLiveControlPhrase] = useState('');
+  const [liveConfirmPhrase, setLiveConfirmPhrase] = useState('');
 
   const inst = useMemo(
     () => instruments.find((i) => i.symbol === strategy?.symbol) || instruments[0],
@@ -76,6 +124,21 @@ export const LiveDeployModal: React.FC<LiveDeployModalProps> = ({
       estimateStrategyRequiredMargin(strategy, inst.lastPrice, lots)
     );
   }, [strategy, inst.lastPrice, capitalAllocatedINR, lots]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetch('/api/broker/live-control', { credentials: 'same-origin' }).then(async (response) => {
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Live controls are unavailable.');
+      if (!cancelled) {
+        setLiveControlHalted(result.halted !== false);
+        setServerRoutingEnabled(result.serverRoutingEnabled === true);
+      }
+    }).catch(() => {
+      if (!cancelled) { setLiveControlHalted(true); setServerRoutingEnabled(false); }
+    });
+    return () => { cancelled = true; };
+  }, []);
 
   const orderSequence = useMemo(() => {
     if (!strategy) return [];
@@ -100,6 +163,95 @@ export const LiveDeployModal: React.FC<LiveDeployModalProps> = ({
   const handleRequestAdmin = async () => {
     const res = await requestAdminBrokerConnection(conn?.broker);
     setStatusMessage({ type: 'info', text: res.message });
+  };
+
+  const handleCreateOrderPreview = async () => {
+    if (!strategy) return;
+    setPreviewBusy(true);
+    setPreviewMessage(null);
+    setPreviewGroupId(null);
+    setOrderPreviews([]);
+    setPreviewMargin(null);
+    setPreviewDailyRisk(null);
+    setPreviewExecutionBlockers([]);
+    setPreviewExecutionEligible(false);
+    setCanResumeDispatch(false);
+    try {
+      const response = await fetch('/api/broker/live-preview', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ strategyId: strategy.id, idempotencyKey: globalThis.crypto.randomUUID() }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || `Preview failed (${response.status}).`);
+      setPreviewGroupId(typeof result.groupId === 'string' ? result.groupId : null);
+      setOrderPreviews(Array.isArray(result.previews) ? result.previews as StrategyOrderPreview[] : []);
+      setPreviewMargin(result.margin && typeof result.margin === 'object' ? result.margin as StrategyMarginPreview : null);
+      setPreviewDailyRisk(result.dailyRisk && typeof result.dailyRisk === 'object' ? result.dailyRisk as StrategyDailyRiskPreview : null);
+      setPreviewExecutionBlockers(Array.isArray(result.executionBlockers)
+        ? result.executionBlockers.filter((item: unknown): item is string => typeof item === 'string') : []);
+      setPreviewExecutionEligible(result.executionEligible === true);
+      setPreviewMessage(result.message || 'Preview created. No broker order was submitted.');
+    } catch (error) {
+      setPreviewMessage(error instanceof Error ? error.message : 'Could not create the strategy order preview.');
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const handleSetLiveControl = async (halted: boolean) => {
+    setPreviewBusy(true);
+    try {
+      const response = await fetch('/api/broker/live-control', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ halted, password,
+          confirmationText: liveControlPhrase }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || `Live safety control update failed (${response.status}).`);
+      setLiveControlHalted(result.halted !== false);
+      setServerRoutingEnabled(result.serverRoutingEnabled === true);
+      setPreviewExecutionEligible(false);
+      setLiveControlPhrase('');
+      setPassword('');
+      setPreviewMessage(result.halted ? 'Live order kill switch is active.' : 'Live order routing is enabled for this account. Create a fresh preview before dispatch.');
+    } catch (error) {
+      setPreviewMessage(error instanceof Error ? error.message : 'Live order control update failed.');
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const handleDispatchPreview = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!previewGroupId || !orderPreviews.length || liveConfirmPhrase !== 'PLACE THIS LIVE STRATEGY') return;
+    setIsSubmitting(true);
+    setPreviewMessage(null);
+    try {
+      const response = await fetch('/api/broker/live-deploy', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ groupId: previewGroupId, password, confirmationText: liveConfirmPhrase,
+          previews: orderPreviews.map(({ intent, previewHash }) => ({ intentId: intent.id, previewHash })) }),
+      });
+      const result = await response.json();
+      const updatedIntents = new Map((Array.isArray(result.intents) ? result.intents : [])
+        .map((intent: any) => [intent.id, intent]));
+      if (updatedIntents.size) setOrderPreviews((current) => current.map((item) => {
+        const updated = updatedIntents.get(item.intent.id) as any;
+        return updated ? { ...item, intent: { ...item.intent, status: updated.status } } : item;
+      }));
+      setPreviewExecutionEligible(false);
+      setCanResumeDispatch(result.status === 'INCOMPLETE' || result.status === 'RISK_BLOCKED');
+      setLiveConfirmPhrase('');
+      if (!response.ok && result.status !== 'RISK_BLOCKED') throw new Error(result.error || `Dispatch failed (${response.status}).`);
+      setPreviewMessage(result.message || result.error || `Live dispatch status: ${result.status || 'INCOMPLETE'}. Check broker activity before another action.`);
+    } catch (error) {
+      setPreviewMessage(error instanceof Error ? error.message : 'Live dispatch did not complete. Check broker activity before retrying.');
+    } finally {
+      setIsSubmitting(false);
+      setPassword('');
+    }
   };
 
   const handleDeployLive = async (e: React.FormEvent) => {
@@ -160,7 +312,7 @@ export const LiveDeployModal: React.FC<LiveDeployModalProps> = ({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h2 id="live-deploy-title" className="text-base font-bold text-white">
-                Live Deployment Unavailable
+                Live Strategy Preview and Dispatch
               </h2>
               <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-500/40">
                 Quant Elite Feature
@@ -168,8 +320,87 @@ export const LiveDeployModal: React.FC<LiveDeployModalProps> = ({
             </div>
 
             <div role="status" className="rounded-lg border border-amber-800 bg-amber-950/40 p-3 text-xs leading-5 text-amber-200">
-              This server has no personal broker order adapter. It cannot place live orders; use the paper trading workspace instead.
+              Automated strategy scheduling remains unavailable. A saved F&amp;O preview can be dispatched only when server checks pass, the account kill switch is enabled, and you enter your password plus the exact confirmation phrase.
             </div>
+            {strategy.segment === 'FNO' && Boolean(strategy.multiLegs?.length) && (
+              <div className="space-y-3 rounded-xl border border-slate-700 bg-slate-950/70 p-4">
+                <div>
+                  <h3 className="text-sm font-bold text-white">Contract and order preview</h3>
+                  <p className="mt-1 text-xs leading-5 text-slate-400">Resolve saved legs from the current contract master, refresh bid/ask from a timestamped Dhan feed, and calculate margin and daily risk. Previewing does not submit an order. Dispatch requires separate password and typed confirmation after all server checks pass.</p>
+                </div>
+                <button type="button" disabled={previewBusy} onClick={() => void handleCreateOrderPreview()}
+                  className="rounded-lg border border-cyan-700 bg-cyan-950/50 px-3 py-2 text-xs font-bold text-cyan-200 disabled:opacity-50">
+                  {previewBusy ? 'Resolving current contracts…' : 'Preview saved F&O strategy'}
+                </button>
+                {previewMessage && <p role="status" className="text-xs text-slate-300">{previewMessage}</p>}
+                <div className="rounded-lg border border-slate-700 bg-slate-900/50 p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className={liveControlHalted ? 'text-rose-300' : 'text-emerald-300'}>
+                      Live kill switch: <strong>{liveControlHalted ? 'HALTED' : 'ENABLED'}</strong> · Server routing: <strong>{serverRoutingEnabled ? 'enabled' : 'disabled'}</strong>
+                    </p>
+                    {liveControlHalted ? <span className="text-slate-400">Enable only after reviewing account readiness.</span>
+                      : <span className="text-slate-400">Halting does not cancel existing broker orders.</span>}
+                  </div>
+                  <label htmlFor="live-control-password" className="mt-2 block text-[11px] text-slate-300">Account password for the live safety control</label>
+                  <input id="live-control-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)}
+                    autoComplete="current-password" className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white" />
+                  <label htmlFor="live-control-confirmation" className="mt-2 block text-[11px] text-slate-300">
+                    Type <strong>{liveControlHalted ? 'ENABLE LIVE ORDER ROUTING' : 'HALT LIVE ORDER ROUTING'}</strong>
+                  </label>
+                  <div className="mt-1 flex flex-wrap gap-2">
+                    <input id="live-control-confirmation" value={liveControlPhrase} onChange={(event) => setLiveControlPhrase(event.target.value)}
+                      className="min-w-[240px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white" />
+                    <button type="button" disabled={previewBusy || !password || liveControlPhrase !== (liveControlHalted ? 'ENABLE LIVE ORDER ROUTING' : 'HALT LIVE ORDER ROUTING') || (liveControlHalted && !serverRoutingEnabled)}
+                      onClick={() => void handleSetLiveControl(!liveControlHalted)}
+                      className="rounded-lg border border-amber-700 bg-amber-950/50 px-3 py-2 text-xs font-bold text-amber-200 disabled:opacity-40">
+                      {liveControlHalted ? 'Enable live routing' : 'HALT live routing'}
+                    </button>
+                  </div>
+                  {!serverRoutingEnabled && liveControlHalted && <p className="mt-2 text-[11px] text-amber-300">The server flag DHAN_LIVE_ROUTING_ENABLED is off; live routing cannot be enabled from this account yet.</p>}
+                </div>
+                {previewExecutionBlockers.length > 0 && <ul className="list-disc space-y-1 rounded-lg border border-amber-800 bg-amber-950/20 px-4 py-3 text-xs text-amber-200">{previewExecutionBlockers.map((blocker, index) => <li key={`${index}-${blocker}`}>{blocker}</li>)}</ul>}
+                {previewGroupId && <p className="text-[10px] text-slate-500">Strategy preview group {previewGroupId.slice(-10)} · all legs are stored as one atomic group.</p>}
+                {previewMargin && <div role="status" className={`rounded-lg border p-3 text-xs ${previewMargin.sufficient ? 'border-emerald-800 bg-emerald-950/20 text-emerald-200' : 'border-rose-800 bg-rose-950/20 text-rose-200'}`}>
+                  <p>Dhan multi-leg margin estimate: <strong>₹{previewMargin.requiredMargin.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong> · available balance: <strong>₹{previewMargin.availableBalance.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong> · {previewMargin.sufficient ? 'sufficient for these legs' : <>short by ₹{previewMargin.shortfall.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</>}.</p>
+                  <p className="mt-1 text-[10px] opacity-80">Current-session estimate at {new Date(previewMargin.calculatedAt).toLocaleTimeString()}. {previewMargin.positionsIncluded ? 'Existing positions' : 'Existing positions excluded'} and {previewMargin.openOrdersIncluded ? 'open orders are included' : 'open orders are excluded'}. The server recalculates margin immediately before any confirmed dispatch.</p>
+                </div>}
+                {previewDailyRisk && <div role="status" className={`rounded-xl border p-3 text-xs ${!previewDailyRisk.verified || previewDailyRisk.limitReached ? 'border-rose-800 bg-rose-950/20 text-rose-200' : 'border-slate-700 bg-slate-900/60 text-slate-200'}`}>
+                  {!previewDailyRisk.verified
+                    ? <p>Account daily-loss status is unverified: {previewDailyRisk.reason || 'Dhan position P&amp;L is incomplete.'} No live dispatch is available.</p>
+                    : !previewDailyRisk.enabled
+                    ? <p>Account daily-loss limit is disabled (₹0 configured). This is a read-only preview; live dispatch remains disabled.</p>
+                    : <p>Account daily P&amp;L from Dhan positions: <strong>₹{(previewDailyRisk.netPnlINR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+                      {' '} (realized ₹{(previewDailyRisk.realizedPnlINR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}, open ₹{(previewDailyRisk.unrealizedPnlINR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+                      {' '}against ₹{(previewDailyRisk.maxDailyLossINR || 0).toLocaleString('en-IN')} limit; ₹{(previewDailyRisk.remainingLossINR || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} loss allowance remains.
+                      {previewDailyRisk.limitReached && <strong> Limit reached; stop live entries.</strong>}</p>}
+                  <p className="mt-1 text-[10px] opacity-75">Broker-reported position P&amp;L is a current snapshot. The server verifies it again before every new strategy leg.</p>
+                </div>}
+                {orderPreviews.length > 0 && <div className="overflow-x-auto rounded-lg border border-slate-800">
+                  <table className="w-full min-w-[700px] text-left text-xs">
+                    <thead className="bg-slate-900 text-slate-400"><tr><th className="p-2">Side</th><th className="p-2">Contract</th><th className="p-2">Qty</th><th className="p-2">LTP</th><th className="p-2">Indicative book price</th><th className="p-2">Intent</th></tr></thead>
+                    <tbody>{orderPreviews.map((item) => <tr key={item.intent.id} className="border-t border-slate-800 text-slate-200">
+                      <td className="p-2">{item.leg.action}</td><td className="p-2">{item.leg.symbol} {item.leg.expiry} {item.leg.strike} {item.leg.optionType}</td>
+                      <td className="p-2 tabular-nums">{item.leg.quantity}</td><td className="p-2 tabular-nums">₹{item.leg.quotePrice.toFixed(2)}</td>
+                      <td className="p-2 tabular-nums">₹{item.leg.indicativeExecutionPrice.toFixed(2)} <span className="block text-[10px] text-slate-500">bid ₹{item.leg.bid.toFixed(2)} / ask ₹{item.leg.ask.toFixed(2)}</span></td>
+                      <td className="p-2 font-mono text-[10px]">{item.intent.status} · {item.intent.id.slice(-8)}</td>
+                    </tr>)}</tbody>
+                  </table>
+                  <p className="border-t border-slate-800 p-2 text-[10px] text-slate-500">Feed packet received {new Date(orderPreviews[0].leg.quoteReceivedAt).toLocaleTimeString()}; last trade {orderPreviews[0].leg.lastTradeAt ? new Date(orderPreviews[0].leg.lastTradeAt).toLocaleTimeString() : 'not reported'}. BUY estimates use ask; SELL estimates use bid. These are indicative, not fill prices. No order has been sent.</p>
+                </div>}
+                {orderPreviews.length > 0 && (previewExecutionEligible || canResumeDispatch) && !liveControlHalted && serverRoutingEnabled && <form onSubmit={handleDispatchPreview}
+                  className="space-y-2 rounded-lg border border-rose-800 bg-rose-950/30 p-3">
+                  <p className="text-xs font-semibold text-rose-200">{canResumeDispatch ? 'Reconcile prior broker status, then continue any remaining confirmed legs in order.' : 'Final live order confirmation · all preview legs will be dispatched in the displayed order.'}</p>
+                  <label htmlFor="live-dispatch-confirmation" className="block text-[11px] text-slate-300">Type <strong>PLACE THIS LIVE STRATEGY</strong></label>
+                  <input id="live-dispatch-confirmation" value={liveConfirmPhrase} onChange={(event) => setLiveConfirmPhrase(event.target.value)}
+                    className="w-full rounded-lg border border-rose-800 bg-slate-950 px-3 py-2 text-xs text-white" />
+                  <button type="submit" disabled={isSubmitting || !password || liveConfirmPhrase !== 'PLACE THIS LIVE STRATEGY'}
+                    className="rounded-lg bg-rose-700 px-4 py-2 text-xs font-extrabold text-white disabled:opacity-40">
+                    {isSubmitting ? 'Checking and dispatching…' : canResumeDispatch ? 'Reconcile and continue confirmed group' : 'Place confirmed live strategy orders'}
+                  </button>
+                  <p className="text-[10px] text-slate-400">The server rechecks password, margin, account P&amp;L, contract identity, token, and static IP before dispatch.</p>
+                </form>}
+              </div>
+            )}
             <p className="text-xs text-slate-400 mt-0.5">
               Strategy: <strong className="text-slate-200">{strategy.name}</strong> · {strategy.symbol} ({strategy.segment})
             </p>
@@ -183,10 +414,10 @@ export const LiveDeployModal: React.FC<LiveDeployModalProps> = ({
               <Lock className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
               <div>
                 <h3 className="text-sm font-bold text-white">
-                  Real-money order routing is unavailable
+                  Automated live strategy scheduling is unavailable
                 </h3>
                 <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                  This project has no verified personal broker adapter. You can continue with virtual trading; no order will be sent from this screen. An admin review request does not connect your broker or authorize trading.
+                  This panel does not start an automated strategy. F&amp;O orders require a separate current preview, server safety checks, your password, and the exact confirmation phrase above. Nothing is submitted unless the final order button is enabled and pressed.
                 </p>
               </div>
             </div>

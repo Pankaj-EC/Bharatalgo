@@ -42,6 +42,37 @@ test('Indian brokerage for F&O Options charges flat fee and STT on sell turnover
   assert.ok(result.netPnl > 1800 && result.netPnl < 2000);
 });
 
+test('F&O option charges use the NSE schedule effective on each order date', () => {
+  const beforeRevision = calculateIndianCharges({
+    segment: 'FNO', isOptions: true, buyPrice: 100, sellPrice: 120, quantity: 65,
+    buyDate: '2026-03-31', sellDate: '2026-03-31', brokeragePerOrder: 20,
+  });
+  const afterRevision = calculateIndianCharges({
+    segment: 'FNO', isOptions: true, buyPrice: 100, sellPrice: 120, quantity: 65,
+    buyDate: '2026-04-01', sellDate: '2026-04-01', brokeragePerOrder: 20,
+  });
+
+  assert.equal(beforeRevision.stt, 7.8); // 0.10% seller-side premium STT
+  assert.equal(afterRevision.stt, 11.7); // 0.15% from 2026-04-01
+  assert.equal(afterRevision.exchangeTurnoverCharges, 5.01); // ₹35.03 per lakh on both sides
+  assert.equal(afterRevision.stampDuty, 0.2); // 0.003% buyer-side premium stamp duty
+  assert.equal(afterRevision.brokerage, 40);
+  assert.match(afterRevision.scheduleId || '', /STT_2026_04/);
+});
+
+test('F&O charges calculate the buyer and seller levies on their own dates', () => {
+  const result = calculateIndianCharges({
+    segment: 'FNO', isOptions: true, buyPrice: 80, sellPrice: 100, quantity: 65,
+    buyDate: '2026-04-01', sellDate: '2026-03-31', brokeragePerOrder: 10,
+  });
+
+  assert.equal(result.stt, 6.5); // Entry sale is still taxed at the pre-April rate.
+  assert.equal(result.stampDuty, 0.16); // Exit purchase uses the April 1 buyer duty.
+  assert.equal(result.brokerage, 20);
+  assert.match(result.scheduleId || '', /STT_PRE_2026_04/);
+  assert.match(result.scheduleId || '', /STT_2026_04/);
+});
+
 test('F&O Option strike calculation accurately computes ATM, ITM, and OTM strikes', () => {
   // NIFTY spot = 24820, step = 50. ATM = 24800
   const atmCe = calculateOptionStrike('NIFTY', 24820, 'CE', 'ATM');
@@ -83,6 +114,40 @@ test('Backtest metrics engine accurately computes win rate, net profit, and max 
   assert.equal(metrics.averageTradePnl, 2800); // 14000 / 5
   assert.ok(metrics.equityCurve.length === 6);
   assert.equal(metrics.equityCurve[metrics.equityCurve.length - 1].equity, 114000);
+});
+
+test('backtest returns daily Sharpe and calendar summaries from trade exit dates', () => {
+  const intraday = [
+    { netPnl: 100, grossPnl: 110, brokerageAndTaxes: 10, entryTime: '2026-10-01 09:35 IST', exitTime: '2026-10-01 09:45 IST' },
+    { netPnl: -20, grossPnl: -10, brokerageAndTaxes: 10, entryTime: '2026-10-01 10:00 IST', exitTime: '2026-10-01 10:20 IST' },
+    { netPnl: -50, grossPnl: -40, brokerageAndTaxes: 10, entryTime: '2026-10-02 09:35 IST', exitTime: '2026-10-02 09:55 IST' },
+    { netPnl: 100, grossPnl: 110, brokerageAndTaxes: 10, entryTime: '2026-11-03 09:35 IST', exitTime: '2026-11-03 10:05 IST' },
+  ];
+  const metrics = calculateBacktestMetrics(10000, intraday);
+  const dailyConsolidated = calculateBacktestMetrics(10000, [
+    { netPnl: 80, exitTime: '2026-10-01 10:20 IST' },
+    { netPnl: -50, exitTime: '2026-10-02 09:55 IST' },
+    { netPnl: 100, exitTime: '2026-11-03 10:05 IST' },
+  ]);
+  assert.equal(metrics.dailyPerformance.length, 3);
+  assert.deepEqual(metrics.monthlyPerformance, [
+    { period: '2026-10', netPnl: 30 },
+    { period: '2026-11', netPnl: 100 },
+  ]);
+  assert.deepEqual(metrics.yearlyPerformance, [{ period: '2026', netPnl: 130 }]);
+  assert.equal(metrics.sharpeRatio, dailyConsolidated.sharpeRatio);
+  assert.equal(metrics.grossPnl, 170);
+  assert.equal(metrics.totalCharges, 40);
+  assert.equal(metrics.expectancy, 32.5);
+  assert.equal(metrics.averageWinningTrade, 100);
+  assert.equal(metrics.averageLosingTrade, -35);
+  assert.equal(metrics.largestWin, 100);
+  assert.equal(metrics.largestLoss, -50);
+  assert.equal(metrics.rewardRiskRatio, 2.86);
+  assert.equal(metrics.maxConsecutiveWins, 1);
+  assert.equal(metrics.maxConsecutiveLosses, 2);
+  assert.equal(metrics.averageTradeDurationMinutes, 20);
+  assert.equal(metrics.dailyPerformance.at(-1)?.equity, 10130);
 });
 
 test('resolveFnoContractDetails computes strike, estimated premium and quantity with official lot size', () => {

@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { inflateRawSync } from 'node:zlib';
+import { STRIKE_STEPS } from './calculations';
+import { DHAN_INDEX_OPTION_SYMBOLS } from './dhanOptionFeasibility';
+import { getDataFilePath } from './dataDirectory';
 import {
   getHistoricalOptionImport,
   HistoricalOptionRow,
@@ -113,9 +116,11 @@ async function scanArchiveDates(buffer: Buffer, fileName: string) {
   return { first, last, textFiles };
 }
 
-export async function loadUnderlyingSpotMap(from: string, to: string): Promise<Map<string, number>> {
-  const filePath = path.resolve(process.cwd(), 'data', 'market_cache', 'NIFTY_1m.json');
-  if (!fs.existsSync(filePath)) throw new Error('Import requires cached NIFTY 1-minute spot history to calculate historical ATM offsets.');
+export async function loadUnderlyingSpotMap(from: string, to: string, symbol = 'NIFTY'): Promise<Map<string, number>> {
+  const normalizedSymbol = symbol.trim().toUpperCase();
+  if (!(DHAN_INDEX_OPTION_SYMBOLS as readonly string[]).includes(normalizedSymbol)) throw new Error('Unsupported historical index option symbol.');
+  const filePath = getDataFilePath('market_cache', `${normalizedSymbol}_1m.json`);
+  if (!fs.existsSync(filePath)) throw new Error(`Import requires cached ${normalizedSymbol} 1-minute spot history to calculate historical ATM offsets.`);
   const lines = readline.createInterface({ input: fs.createReadStream(filePath, { encoding: 'utf8' }), crlfDelay: Infinity });
   const spots = new Map<string, number>();
   let insideCandles = false;
@@ -137,11 +142,21 @@ export async function loadUnderlyingSpotMap(from: string, to: string): Promise<M
     objectLines = null;
   }
   lines.close();
-  if (!spots.size) throw new Error(`No cached NIFTY 1-minute spot bars overlap the archive range ${from} to ${to}.`);
+  if (!spots.size) throw new Error(`No cached ${normalizedSymbol} 1-minute spot bars overlap the archive range ${from} to ${to}.`);
   return spots;
 }
 
-export function nearestNiftyAtm(spot: number) { return Math.floor(spot / 50 + 0.5) * 50; }
+export function nearestIndexAtm(spot: number, symbol: string) {
+  const normalizedSymbol = symbol.trim().toUpperCase();
+  const step = STRIKE_STEPS[normalizedSymbol];
+  if (!(DHAN_INDEX_OPTION_SYMBOLS as readonly string[]).includes(normalizedSymbol) || !Number.isFinite(step) || step <= 0) {
+    throw new Error(`No supported strike interval is configured for ${normalizedSymbol || 'the selected index'}.`);
+  }
+  return Math.floor(spot / step + 0.5) * step;
+}
+
+/** Kept for existing integrations and tests that explicitly map NIFTY rows. */
+export function nearestNiftyAtm(spot: number) { return nearestIndexAtm(spot, 'NIFTY'); }
 
 const activeImports = new Set<string>();
 export async function runHistoricalOptionImport(id: string, ownerId: string) {
@@ -149,12 +164,17 @@ export async function runHistoricalOptionImport(id: string, ownerId: string) {
   if (!job || activeImports.has(id) || job.status === 'complete' || job.status === 'failed') return;
   activeImports.add(id);
   try {
+    const symbol = job.symbol.trim().toUpperCase();
+    const strikeStep = STRIKE_STEPS[symbol];
+    if (!(DHAN_INDEX_OPTION_SYMBOLS as readonly string[]).includes(symbol) || !Number.isFinite(strikeStep) || strikeStep <= 0) {
+      throw new Error(`Historical option import does not support ${symbol || 'the selected index'}.`);
+    }
     if (!fs.existsSync(job.filePath)) throw new Error('Uploaded source file is missing; upload it again to restart the import.');
     const source = fs.readFileSync(job.filePath);
-    updateHistoricalOptionImport(id, ownerId, { status: 'running', phase: 'Checking option rows and matching NIFTY spot history', updatedAt: Date.now(), progress: 0, total: 0, error: null });
+    updateHistoricalOptionImport(id, ownerId, { status: 'running', phase: `Checking option rows and matching ${symbol} spot history`, updatedAt: Date.now(), progress: 0, total: 0, error: null });
     const coverage = await scanArchiveDates(source, job.fileName);
-    updateHistoricalOptionImport(id, ownerId, { phase: 'Loading matching NIFTY 1-minute spot bars', total: coverage.textFiles, updatedAt: Date.now() });
-    const spots = await loadUnderlyingSpotMap(coverage.first, coverage.last);
+    updateHistoricalOptionImport(id, ownerId, { phase: `Loading matching ${symbol} 1-minute spot bars`, total: coverage.textFiles, updatedAt: Date.now() });
+    const spots = await loadUnderlyingSpotMap(coverage.first, coverage.last, symbol);
     let progress = 0; let imported = 0; let mapped = 0; let skipped = 0;
     await visitTextFiles(source, job.fileName, async (name, body) => {
       const expectedContract = contractFromFilename(name);
@@ -166,9 +186,9 @@ export async function runHistoricalOptionImport(id: string, ownerId: string) {
         if (!line.trim()) return;
         if (!row || (expectedContract && (row.optionType !== expectedContract.optionType || row.strike !== expectedContract.strike))) { pendingSkipped++; return; }
         const spot = spots.get(`${row.tradingDate} ${row.time}`);
-        const offset = spot == null ? null : (row.strike - nearestNiftyAtm(spot)) / 50;
+        const offset = spot == null ? null : (row.strike - nearestIndexAtm(spot, symbol)) / strikeStep;
         if (offset != null && !Number.isInteger(offset)) { pendingSkipped++; return; }
-        batch.push({ symbol: 'NIFTY', optionType: row.optionType, strike: row.strike, tradingDate: row.tradingDate,
+        batch.push({ symbol, optionType: row.optionType, strike: row.strike, tradingDate: row.tradingDate,
           time: row.time, timestamp: Date.parse(`${row.tradingDate}T${row.time}:00+05:30`), underlyingSpot: spot ?? null,
           offset, open: row.open, high: row.high, low: row.low, close: row.close, volume: row.volume, sourceFile: name });
         importedForFile++;

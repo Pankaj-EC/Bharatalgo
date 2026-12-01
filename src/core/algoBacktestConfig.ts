@@ -260,7 +260,7 @@ export interface StrategyParamDraft {
   promptOriginal?: string;
   symbol: string;
   segment: MarketSegment;
-  timeframe: '1m' | '5m' | '15m' | '1h' | '1D';
+  timeframe: Strategy['timeframe'];
   strategyType: StrategyType;
   params: AlgoBacktestParams;
   legs: StrategyOptionLeg[];

@@ -15,6 +15,7 @@ import {
   StrategyType,
 } from '../types/trading';
 import { getTierCapabilities } from '../core/calculations';
+import { BACKTEST_ENGINE_VERSION } from '../core/backtestEngine';
 import { rangeToMonths } from '../core/marketDataRanges';
 import {
   buildStrategyFromAlgoParams,
@@ -60,6 +61,7 @@ interface StoredFileMeta {
   fileName: string; symbol: string; interval: string; totalStoredBars: number;
   newlyAppendedBars: number; earliestBarTime: string; latestBarTime: string; lastUpdatedIso: string;
 }
+type BacktestInterval = `${number}m` | '1d' | '1w';
 
 const PROMPT_STARTERS = [
   {
@@ -111,9 +113,6 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
   } : tierCaps;
 
   const [selectedStrategyId, setSelectedStrategyId] = useState<string>(resumeDraft?.strategy?.id || '');
-  const [resumePending, setResumePending] = useState<boolean>(() => Boolean(resumeDraft?.resumePending));
-  const [resumeMode] = useState<'tick' | 'instant'>(() => resumeDraft?.mode === 'tick' ? 'tick' : 'instant');
-  const resumeAttemptedRef = useRef(false);
 
   // Prompt-First Hidden Parameter Window State:
   // Initially hidden unless user arrived from Strategy Studio with an explicit strategy
@@ -165,13 +164,30 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
     seedStrat?.equityShares || 100
   );
 
-  // Multi-timeframe simulation controls (7 canonical timeframes)
-  // Backtests evaluate every completed one-minute bar; there is no user-selectable timeframe.
-  const runInterval = '1m';
+  // Raw market candles are stored once at one-minute resolution; only the
+  // simulation timeframe varies and is aggregated from the SQLite rows.
+  const [runInterval,setRunInterval]=useState<BacktestInterval>(()=>{
+    const saved=String(resumeDraft?.backtestInterval||seedStrat?.timeframe||'1m').toLowerCase();
+    return /^(?:[1-9]\d{0,2}m|1d|1w)$/.test(saved)&&(!saved.endsWith('m')||Number(saved.slice(0,-1))<=240)?saved as BacktestInterval:'1m';
+  });
   const [selectedRange, setSelectedRange] = useState<string>(resumeDraft?.selectedRange || (caps.allowedDailyRanges.includes('1y') ? '1y' : '6mo'));
+  const [initialCapital, setInitialCapital] = useState<number>(() => {
+    const saved = Number(resumeDraft?.initialCapital);
+    return Number.isFinite(saved) && saved > 0 ? saved : 100000;
+  });
   const [isLoadingData, setIsLoadingData] = useState<boolean>(false);
+  const activeBacktestControllerRef = useRef<AbortController | null>(null);
   const [candleCount, setCandleCount] = useState<number>(0);
   const [storageSource, setStorageSource] = useState<string>('Ready on demand');
+  const [optionDatasetMeta, setOptionDatasetMeta] = useState<{
+    version: string;
+    providers: string[];
+    completeBars: number;
+    requestedBars: number;
+    legCoverage: Array<Record<string, unknown>>;
+    datasetSummaries: Array<Record<string, unknown>>;
+    timingsMs?: Record<string, number>;
+  } | null>(null);
   const [activeFileMeta, setActiveFileMeta] = useState<StoredFileMeta | null>(null);
   const [clampNotice, setClampNotice] = useState<string | null>(null);
 
@@ -219,7 +235,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
       promptOriginal: promptInput,
       symbol: paramSymbol,
       segment: paramSegment,
-      timeframe: '1m',
+      timeframe: (runInterval==='1d'?'1D':runInterval) as Strategy['timeframe'],
       strategyType: paramStrategyType,
       params: algoParams,
       legs: paramLegs,
@@ -253,6 +269,8 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
     setParamStrategyType(s.strategyType || 'INDICATOR_CROSSOVER');
     setParamSymbol(s.symbol || 'NIFTY');
     setParamSegment(s.segment || 'FNO');
+    const savedInterval=String(s.timeframe||'1m').toLowerCase();
+    setRunInterval(/^(?:[1-9]\d{0,2}m|1d|1w)$/.test(savedInterval)&&(!savedInterval.endsWith('m')||Number(savedInterval.slice(0,-1))<=240)?savedInterval as BacktestInterval:'1m');
     setParamLegs(s.multiLegs || []);
     setParamOrbConfig(s.orbConfig);
     setParamIndicators(s.indicators || []);
@@ -315,6 +333,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
     setSimResult(null);
     setCandleCount(0);
     setStorageSource('Ready on demand');
+      setOptionDatasetMeta(null);
     setClampNotice(null);
     setPromptSourceBadge(null);
 
@@ -358,8 +377,11 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
     modeOverride?: 'tick' | 'instant'
   ) => {
     if (!activeStrat) return;
-    resumeAttemptedRef.current = true;
-
+    if (activeBacktestControllerRef.current) return;
+    if (!Number.isFinite(initialCapital) || initialCapital <= 0 || initialCapital > 1_000_000_000_000) {
+      setClampNotice('Starting capital must be greater than zero and at most ₹1,000,000,000,000. No backtest was run.');
+      return;
+    }
     const targetMode = modeOverride || simulationMode;
     if (targetMode === 'tick' && !caps.allowTickByTickSimulation) {
       setIsUpgradeModalOpen(true);
@@ -367,14 +389,32 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
     }
 
     setSimulationMode(targetMode);
-    setResumePending(true);
     try {
-      localStorage.setItem(`algotrade:${currentUser.id}:backtest-draft`, JSON.stringify({ strategy: activeStrat, promptInput, algoParams, selectedRange, mode: targetMode, resumePending: true }));
+    localStorage.setItem(`algotrade:${currentUser.id}:backtest-draft`, JSON.stringify({ strategy: activeStrat, promptInput, algoParams, selectedRange, initialCapital, backtestInterval:runInterval, mode: targetMode, resumePending: false }));
     } catch { /* keep the in-memory backtest available when browser storage is full */ }
     setIsLoadingData(true);
     setIsPlaying(false);
+    const requestController = new AbortController();
+    activeBacktestControllerRef.current = requestController;
+    let adminActivityEventId:string|undefined;
+    let adminActivityStatus:'complete'|'failed'|'cancelled'='failed';
+    let adminActivityDetails:Record<string,unknown>={symbol:activeStrat.symbol,interval:runInterval,startDate:algoParams.startDate,endDate:algoParams.endDate};
 
     try {
+      if(isAdmin){
+        try{
+          const activityResponse=await fetch('/api/admin/operational-log/simulation',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({status:'running',details:adminActivityDetails})});
+          const activityPayload=await activityResponse.json().catch(()=>({}));
+          if(activityResponse.ok&&typeof activityPayload.eventId==='string')adminActivityEventId=activityPayload.eventId;
+        }catch{/* activity logging must not block a backtest */}
+      }
+      const updateAdminPhase=(message:string,details:Record<string,unknown>={})=>{
+        if(!isAdmin||!adminActivityEventId)return;
+        void fetch('/api/admin/operational-log/simulation',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({status:'phase',eventId:adminActivityEventId,message,details:{...adminActivityDetails,...details}})}).catch(()=>undefined);
+      };
+      updateAdminPhase('Checking historical SQL coverage',{phase:'SQL coverage',sqlStatus:'checking'});
       const derivedRange = deriveRangeFromDates(
         algoParams.startDate,
         algoParams.endDate,
@@ -388,9 +428,16 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
         runInterval,
         forceAppendDelta,
         'dhan',
-        true,
-        { from: algoParams.startDate, to: algoParams.endDate }
+        false,
+        { from: algoParams.startDate, to: algoParams.endDate },
+        requestController.signal,
+        true
       );
+      if (requestController.signal.aborted) {
+        const cancelled = new Error('Backtest data preparation was cancelled.');
+        cancelled.name = 'AbortError';
+        throw cancelled;
+      }
       if (response.error || response.candles.length < 2) {
         setSimResult(null);
         setMetrics(null);
@@ -399,6 +446,10 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
         setClampNotice(response.error || `The market-data service returned fewer than two candles for ${activeStrat.symbol}. No backtest was run.`);
         return;
       }
+      updateAdminPhase(response.source==='cache'?'Historical candles loaded from the persistent cache':'Historical candles checked and missing range filled before simulation',{
+        phase:'Historical data ready',sqlStatus:response.sqlCache?.status||'unknown',bars:response.candles.length,
+        ...(response.sqlCache?.candles!==undefined?{cachedBars:response.sqlCache.candles}:{}),
+        ...(response.sqlCache?.error?{sqlError:response.sqlCache.error}:{})});
       const rawCandles = response.candles;
       const dateFiltered = filterCandlesByDateRange(
         rawCandles,
@@ -418,14 +469,24 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
       }
 
       let optionCandlesByLeg: Record<string, Candle[]> | undefined;
-      let missingOptionDataNotice: string | null = null;
+      let optionRunMeta: {
+        version: string;
+        providers: string[];
+        completeBars: number;
+        requestedBars: number;
+        legCoverage: Array<Record<string, unknown>>;
+        datasetSummaries: Array<Record<string, unknown>>;
+        timingsMs?: Record<string, number>;
+      } | null = null;
       if (activeStrat.segment === 'FNO') {
         if (!activeStrat.multiLegs?.length) {
           throw new Error('The prompt did not produce any F&O option legs to price with real contract history.');
         }
+        updateAdminPhase('Checking option leg SQL coverage; missing candles will be downloaded and stored before simulation',{phase:'Option SQL coverage',sqlStatus:'checking',legs:activeStrat.multiLegs.length});
         const fnoResponse = await fetch('/api/market/fno-backtest-history', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: requestController.signal,
           body: JSON.stringify({
             symbol: activeStrat.symbol,
             interval: runInterval,
@@ -439,12 +500,25 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
           if (fnoData.error === 'Underlying candles and at least one option leg are required.') {
             throw new Error('The backtest server is still running the old F&O route. Restart the server (`npm run dev`) and run the backtest again.');
           }
-          throw new Error(fnoData.error || `Option history request failed (${fnoResponse.status}).`);
+          const dataWarnings = Array.isArray(fnoData.dataWarnings) ? fnoData.dataWarnings.map(String) : [];
+          throw new Error([fnoData.error || `Option history request failed (${fnoResponse.status}).`, ...dataWarnings].join(' '));
         }
         optionCandlesByLeg = Object.fromEntries(fnoData.legSeries.map((series: { legId: string; candles: Candle[] }) => [series.legId, series.candles]));
+        const providers = Array.isArray(fnoData.dataProvider) ? fnoData.dataProvider.map(String) : [];
+        const coverage = fnoData.coverage || {};
+        optionRunMeta = { version:String(fnoData.datasetVersion || 'unknown'),providers,
+          completeBars:Number(coverage.completeBars || 0),requestedBars:Number(coverage.requestedSpotBars || evaluatedCandles.length),
+          legCoverage:Array.isArray(fnoData.legCoverage) ? fnoData.legCoverage : [],
+          datasetSummaries:Array.isArray(fnoData.datasetSummaries) ? fnoData.datasetSummaries : [],
+          timingsMs:fnoData.timingsMs && typeof fnoData.timingsMs==='object' ? fnoData.timingsMs : undefined };
+        setOptionDatasetMeta(optionRunMeta);
         const optionLegIds = activeStrat.multiLegs.map((leg) => leg.id);
+        const optionTimestampsByLeg = new Map(optionLegIds.map((legId) => [
+          legId,
+          new Set((optionCandlesByLeg?.[legId] || []).map((optionCandle) => optionCandle.timestamp)),
+        ]));
         const commonTimestampCount = evaluatedCandles.filter((candle) =>
-          optionLegIds.every((legId) => optionCandlesByLeg?.[legId]?.some((optionCandle) => optionCandle.timestamp === candle.timestamp))
+          optionLegIds.every((legId) => optionTimestampsByLeg.get(legId)?.has(candle.timestamp))
         ).length;
         if (commonTimestampCount < 2) {
           throw new Error('Fewer than two timestamps with real candles were returned for every option leg. No complete multi-leg backtest can be calculated.');
@@ -452,23 +526,24 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
         const missingRanges = Array.isArray(fnoData.missingRanges) ? fnoData.missingRanges as Array<{
           from: string; to: string; legIds: string[]; bars: number;
         }> : [];
-        if (missingRanges.length) {
-          const shown = missingRanges.slice(0, 5).map((range) =>
-            `${range.from} to ${range.to} (${range.legIds.join(', ')})`
-          );
+        if (commonTimestampCount !== evaluatedCandles.length) {
+          const shown = missingRanges.slice(0, 5).map((range) => `${range.from} to ${range.to} (${range.legIds.join(', ')})`);
           const remainder = missingRanges.length > shown.length ? `; plus ${missingRanges.length - shown.length} more gaps` : '';
-          missingOptionDataNotice = `Partial backtest: ${missingRanges.length} option-data gap(s) were skipped. Missing: ${shown.join('; ')}${remainder}. P&L uses only timestamps with real candles for every leg.`;
+          const details = shown.length ? ` Missing: ${shown.join('; ')}${remainder}.` : '';
+          throw new Error(`Real option history covers only ${commonTimestampCount}/${evaluatedCandles.length} requested timestamps. No backtest was run.${details}`);
         }
       }
 
       setCandleCount(evaluatedCandles.length);
+      updateAdminPhase('Historical data ready in SQL; running strategy simulation',{phase:'Simulation',sqlStatus:'ready',bars:evaluatedCandles.length,
+        ...(optionRunMeta?{completeBars:optionRunMeta.completeBars,requestedBars:optionRunMeta.requestedBars,dataPrepMs:optionRunMeta.timingsMs?.totalPreparation}:{})});
 
       if (response.meta) {
         setActiveFileMeta(response.meta);
       }
 
       const providerLabel = activeStrat.segment === 'FNO'
-        ? 'Live market data + historical rolling option candles'
+        ? `Option data: ${optionRunMeta?.providers.join(', ') || 'provider unavailable'}`
         : response.dataProvider || 'Platform market data';
       const windowNote =
         dateFiltered.length >= 2
@@ -491,21 +566,26 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
         );
       }
 
-      const runNotices = [
-        response.wasClamped
-          ? `Requested date range exceeded the available market-data history window. Clamped to ${response.maxAllowed.toUpperCase()}.`
-          : null,
-        missingOptionDataNotice,
-      ].filter(Boolean);
+      const runNotices = [response.wasClamped
+        ? `Requested date range exceeded the available market-data history window. Clamped to ${response.maxAllowed.toUpperCase()}.`
+        : null].filter(Boolean);
       setClampNotice(runNotices.join(' '));
 
-      const simulation = runTickSimulation(
+      updateAdminPhase('Running strategy simulation in a background worker',{phase:'Simulation',bars:evaluatedCandles.length});
+      const simulation = await runTickSimulation(
         activeStrat,
         rangeToMonths(response.range),
         evaluatedCandles,
         undefined,
-        optionCandlesByLeg
+        optionCandlesByLeg,
+        initialCapital,
+        targetMode === 'tick',
+        requestController.signal
       );
+      adminActivityStatus='complete';
+      adminActivityDetails={...adminActivityDetails,bars:evaluatedCandles.length,trades:simulation.metrics.totalTrades,netProfit:simulation.metrics.netProfit,
+        engineMs:simulation.timingsMs?.total,indicatorMs:simulation.timingsMs?.indicatorCalculation,simulationMs:simulation.timingsMs?.strategySimulation,
+        aggregationMs:simulation.timingsMs?.resultAggregation,dataPrepMs:optionRunMeta?.timingsMs?.totalPreparation};
       setSimResult(simulation);
       setMetrics(simulation.metrics);
 
@@ -520,33 +600,31 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
 
       await refreshCacheStatus();
     } catch (e) {
-      console.warn('Simulation execution error:', e);
+      adminActivityStatus=requestController.signal.aborted?'cancelled':'failed';
+      if (!requestController.signal.aborted) console.warn('Simulation execution error:', e);
       setMetrics(null);
       setSimResult(null);
       setStorageSource('Historical market data unavailable');
-      setClampNotice(e instanceof Error ? e.message : 'Backtest failed while processing historical market data. No result was produced.');
+      setClampNotice(requestController.signal.aborted
+        ? 'Backtest data preparation was cancelled. Any fully downloaded SQL chunks remain available for the next run.'
+        : e instanceof Error ? e.message : 'Backtest failed while processing historical market data. No result was produced.');
     } finally {
+      if (activeBacktestControllerRef.current === requestController) activeBacktestControllerRef.current = null;
+      if(isAdmin&&adminActivityEventId){
+        void fetch('/api/admin/operational-log/simulation',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({status:adminActivityStatus,eventId:adminActivityEventId,details:adminActivityDetails})}).catch(()=>undefined);
+      }
       setIsLoadingData(false);
-      setResumePending(false);
     }
   };
-
-  const resumeHandlerRef = useRef<((forceAppendDelta?: boolean, modeOverride?: 'tick' | 'instant') => Promise<void>) | null>(null);
-  resumeHandlerRef.current = handleExecuteSimulation;
-  useEffect(() => {
-    if (!resumePending || isLoadingData || resumeAttemptedRef.current) return;
-    resumeAttemptedRef.current = true;
-    const timer = window.setTimeout(() => { void resumeHandlerRef.current?.(false, resumeMode); }, 0);
-    return () => window.clearTimeout(timer);
-  }, [resumePending, isLoadingData, resumeMode]);
 
   useEffect(() => {
     try {
       localStorage.setItem(`algotrade:${currentUser.id}:backtest-draft`, JSON.stringify({
-        strategy: activeStrat, promptInput, algoParams, selectedRange, mode: simulationMode, resumePending,
+        strategy: activeStrat, promptInput, algoParams, selectedRange, initialCapital, backtestInterval:runInterval, mode: simulationMode, resumePending: false,
       }));
     } catch { /* the backtest can still run for this page session */ }
-  }, [currentUser.id, activeStrat, promptInput, algoParams, selectedRange, simulationMode, resumePending]);
+  }, [currentUser.id, activeStrat, promptInput, algoParams, selectedRange, initialCapital, runInterval, simulationMode]);
 
   const handleSaveCurrentStrategy = () => {
     addStrategy(activeStrat);
@@ -648,11 +726,19 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
     const header = [
       `# AlgoTrade IN Backtest Run Output`,
       `# Strategy: ${activeStrat.name} (${activeStrat.symbol} - ${activeStrat.segment})`,
-      `# Run Type: One-minute event evaluation | Window: ${algoParams.startDate} to ${algoParams.endDate} | Bars: ${candleCount}`,
+      `# Run Type: One-minute event evaluation | Window: ${algoParams.startDate} to ${algoParams.endDate} | Bars: ${candleCount} | Engine: AlgoTrade IN ${simResult?.engineVersion || BACKTEST_ENGINE_VERSION}`,
+      `# Initial capital: INR ${simResult?.initialCapital ?? initialCapital}`,
+      ...(optionDatasetMeta ? [`# Options dataset: ${optionDatasetMeta.version} | Providers: ${optionDatasetMeta.providers.join(', ') || 'none'} | Complete bars: ${optionDatasetMeta.completeBars}/${optionDatasetMeta.requestedBars}`] : []),
+      ...(optionDatasetMeta ? [`# Options data provenance: ${JSON.stringify({legCoverage:optionDatasetMeta.legCoverage,datasetSummaries:optionDatasetMeta.datasetSummaries})}`] : []),
+      ...(optionDatasetMeta?.timingsMs ? [`# Options data preparation timings (ms): ${JSON.stringify(optionDatasetMeta.timingsMs)}`] : []),
+      ...(activeStrat.segment === 'FNO' && simResult ? [`# Execution assumptions: ${simResult.executionAssumptions.priceReference} reference; ${simResult.executionAssumptions.slippagePercent}% slippage plus half of ${simResult.executionAssumptions.bidAskSpreadPercent}% assumed spread on each fill; bid/ask quotes unavailable; ₹${simResult.executionAssumptions.brokeragePerOrder} brokerage per order; fees dated by entry/exit IST date.`] : []),
+      ...(simResult ? [`# Same-bar SL/target collision policy: ${simResult.executionAssumptions.sameBarStopTargetPolicy === 'STOP_LOSS_FIRST' ? 'assume stop-loss is hit first because OHLC data does not identify intrabar order' : simResult.executionAssumptions.sameBarStopTargetPolicy}.`] : []),
+      ...(metrics.trades.some((trade) => trade.chargeBreakdown?.usesEstimatedLegacyExchangeRates) ? ['# Charge warning: NSE transaction charges before 2024-10-01 are estimated because charges were member-volume tiered.'] : []),
+      `# Strategy configuration: ${JSON.stringify(activeStrat)}`,
       ...(clampNotice ? [`# Data notice: ${clampNotice}`] : []),
       `# Net Profit: INR ${metrics.netProfit} (${metrics.netProfitPercent}%) | Win Rate: ${metrics.winRate}% | Sharpe: ${metrics.sharpeRatio} | Max DD: -${metrics.maxDrawdownPercent}%`,
       ``,
-      `TradeID,Contract,Side,Quantity,EntryTime,ExitTime,EntryPrice,ExitPrice,GrossPnL,BrokerageAndSTT,NetPnL,Status`,
+      `TradeID,Contract,Side,Quantity,EntryTime,ExitTime,EntryPrice,ExitPrice,GrossPnL,BrokerageAndTaxes,NetPnL,Status,OptionLegsJSON`,
     ].join('\n');
 
     const rows = metrics.trades.map(
@@ -661,7 +747,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
           2
         )},${t.exitPrice.toFixed(2)},${t.grossPnl.toFixed(2)},${t.brokerageAndTaxes.toFixed(2)},${t.netPnl.toFixed(
           2
-        )},${t.status}`
+        )},${t.status},"${JSON.stringify(t.optionLegs || []).replace(/"/g,'""')}"`
     );
 
     const csvContent = `${header}\n${rows.join('\n')}\n`;
@@ -865,6 +951,18 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {isLoadingData && (
+              <button type="button" onClick={() => activeBacktestControllerRef.current?.abort()}
+                className="px-3 py-2 text-xs font-semibold text-rose-200 bg-rose-950/60 hover:bg-rose-900/70 border border-rose-700/50 rounded-lg transition-colors">
+                Cancel backtest
+              </button>
+            )}
+            <label className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300">
+              <span>Starting capital (INR)</span>
+              <input aria-label="Backtest starting capital in INR" type="number" min={1} max={1_000_000_000_000} step={10000}
+                value={initialCapital || ''} onChange={(event) => setInitialCapital(event.target.value === '' ? 0 : Number(event.target.value))}
+                className="w-28 bg-transparent text-right font-mono text-white outline-none" />
+            </label>
             {!isParameterWindowOpen && (
               <button
                 type="button"
@@ -988,6 +1086,8 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
           onStrategyNameChange={setParamStrategyName}
           strategyType={paramStrategyType}
           symbol={paramSymbol}
+          backtestInterval={runInterval}
+          onBacktestIntervalChange={value=>setRunInterval(value as BacktestInterval)}
           onSymbolChange={(sym) => {
             setParamSymbol(sym);
             const lot = sym === 'BANKNIFTY' ? 30 : sym === 'FINNIFTY' ? 60 : sym === 'SENSEX' ? 20 : sym === 'MIDCPNIFTY' ? 120 : 65;
@@ -1261,7 +1361,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
       {metrics && (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           <div className="bg-[#121A2D] border border-slate-800 rounded-xl p-3.5">
-            <div className="text-[11px] font-semibold text-slate-400">Net Profit (After STT)</div>
+            <div className="text-[11px] font-semibold text-slate-400">Net Profit (After charges)</div>
             <div
               className={`text-lg font-bold font-mono tabular-nums mt-1 ${
                 metrics.netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'
@@ -1323,6 +1423,56 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
         </div>
       )}
 
+      {metrics && (
+        <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          {[
+            ['Gross P&L', metrics.grossPnl],
+            ['Brokerage and charges', metrics.totalCharges],
+            ['Average winner', metrics.averageWinningTrade],
+            ['Average loser', metrics.averageLosingTrade],
+            ['Expectancy / trade', metrics.expectancy],
+            ['Average reward / risk', metrics.rewardRiskRatio],
+            ['Largest win', metrics.largestWin],
+            ['Largest loss', metrics.largestLoss],
+            ['Longest win streak', metrics.maxConsecutiveWins],
+            ['Longest loss streak', metrics.maxConsecutiveLosses],
+            ['Average duration (min)', metrics.averageTradeDurationMinutes],
+          ].map(([label, value]) => (
+            <div key={String(label)} className="bg-[#121A2D] border border-slate-800 rounded-xl p-3">
+              <div className="text-[10px] font-semibold text-slate-400">{label}</div>
+              <div className="mt-1 text-sm font-bold font-mono text-white tabular-nums">
+                {label === 'Longest win streak' || label === 'Longest loss streak' || label === 'Average duration (min)' || label === 'Average reward / risk'
+                  ? (value ?? 0)
+                  : <Rupee amount={Number(value || 0)} showPlusSign iconClassName="w-3 h-3 inline -mt-0.5 mr-0.5" />}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {metrics && (
+        <details className="mt-3 rounded-xl border border-slate-800 bg-[#0D1424]">
+          <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-slate-200">Daily, monthly and yearly net P&L</summary>
+          <div className="grid gap-4 p-4 pt-0 lg:grid-cols-3">
+            {([
+              ['Daily', metrics.dailyPerformance?.map(({ period, netPnl }) => ({ period, netPnl })) || []],
+              ['Monthly', metrics.monthlyPerformance || []],
+              ['Yearly', metrics.yearlyPerformance || []],
+            ] as const).map(([title, rows]) => (
+              <div key={title} className="max-h-64 overflow-auto rounded-lg border border-slate-800">
+                <div className="sticky top-0 bg-slate-900 px-3 py-2 text-xs font-bold text-slate-300">{title}</div>
+                {rows.length ? rows.map((row) => (
+                  <div key={row.period} className="flex justify-between gap-3 border-t border-slate-800 px-3 py-2 text-xs">
+                    <span className="text-slate-400">{row.period}</span>
+                    <span className={row.netPnl >= 0 ? 'font-mono text-emerald-300' : 'font-mono text-rose-300'}><Rupee amount={row.netPnl} showPlusSign /></span>
+                  </div>
+                )) : <div className="px-3 py-2 text-xs text-slate-500">No dated trades.</div>}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+
       {/* Execution Governance Telemetry Strip */}
       {metrics && (
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#0D1424] border border-slate-800 text-xs font-mono tabular-nums">
@@ -1357,7 +1507,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
                   : 'Historical Capital Equity Curve'}
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Base Capital: <Rupee amount={100000} /> · Net of Indian STT, 18% GST, SEBI turnover, and 0.05% execution slippage
+                Starting Capital: <Rupee amount={simResult?.initialCapital ?? initialCapital} /> · OHLC-close fills with {simResult?.executionAssumptions.slippagePercent ?? currentUser.settings?.defaultSlippagePercent ?? 0.05}% slippage and half of {simResult?.executionAssumptions.bidAskSpreadPercent ?? currentUser.settings?.defaultBidAskSpreadPercent ?? 0}% assumed spread. When an OHLC bar touches both stop and target, the stop is assumed first. Bid/ask quotes are unavailable.
               </p>
             </div>
             <span className="text-xs font-mono text-slate-400 tabular-nums">
@@ -1377,7 +1527,8 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
                 Backtest Run Trade Ledger
               </h3>
               <p className="text-xs text-slate-400">
-                Chronological execution log with entry/exit timestamps, gross profit, and statutory Indian brokerage/taxes
+                Chronological execution log. Charges use entry/exit date schedules and configured per-order brokerage; pre-2024-10-01 exchange charges are estimated.
+                {optionDatasetMeta ? ` · ${optionDatasetMeta.version} · ${optionDatasetMeta.providers.join(', ')} · ${optionDatasetMeta.completeBars}/${optionDatasetMeta.requestedBars} complete bars${optionDatasetMeta.timingsMs ? ` · data prep ${optionDatasetMeta.timingsMs.totalPreparation} ms (spot ${optionDatasetMeta.timingsMs.spotDownloadAndCache}, SQLite ${optionDatasetMeta.timingsMs.sqliteLoad}, options ${optionDatasetMeta.timingsMs.optionProviderFallback})` : ''}` : ''}
               </p>
             </div>
             <div className="flex items-center gap-3">
@@ -1410,7 +1561,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
                   <th className="py-2.5 px-4 text-right">Entry Price</th>
                   <th className="py-2.5 px-4 text-right">Exit Price</th>
                   <th className="py-2.5 px-4 text-right">Gross P&L</th>
-                  <th className="py-2.5 px-4 text-right">STT & Taxes</th>
+                  <th className="py-2.5 px-4 text-right">Brokerage & Charges</th>
                   <th className="py-2.5 px-4 text-right">Net P&L</th>
                   <th className="py-2.5 px-4 text-right">Exit Reason</th>
                 </tr>
@@ -1444,6 +1595,10 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
                     <td className="py-2.5 px-4 text-right font-sans text-[11px] text-slate-300">
                       {t.status.replace('_', ' ')}
                     </td>
+                    {t.optionLegs?.length ? <td colSpan={10} className="px-4 pb-3 text-left text-[11px] text-slate-400">
+                      {t.optionLegs.map(leg=><span key={leg.legId} className="mr-4 inline-block">{leg.action} {leg.contract}{leg.expiryDate ? ` · ${leg.expiryDate}` : ''} × {leg.quantity}: ref ₹{leg.entryReferencePrice?.toFixed(2) ?? '—'} → ₹{leg.exitReferencePrice?.toFixed(2) ?? '—'}; fill ₹{leg.entryPrice.toFixed(2)} → ₹{leg.exitPrice.toFixed(2)} · Gross ₹{leg.grossPnl.toFixed(2)} · Charges ₹{leg.charges.toFixed(2)}</span>)}
+                      {t.chargeBreakdown ? <span className="block mt-1">Fees: brokerage ₹{t.chargeBreakdown.brokerage.toFixed(2)}, STT ₹{t.chargeBreakdown.stt.toFixed(2)}, exchange ₹{t.chargeBreakdown.exchangeTurnoverCharges.toFixed(2)}, GST ₹{t.chargeBreakdown.gst.toFixed(2)}, SEBI ₹{t.chargeBreakdown.sebiCharges.toFixed(2)}, stamp ₹{t.chargeBreakdown.stampDuty.toFixed(2)} · {t.chargeBreakdown.scheduleId || 'equity schedule'}{t.chargeBreakdown.usesEstimatedLegacyExchangeRates ? ' · legacy exchange-rate estimate' : ''}</span> : null}
+                    </td> : null}
                   </tr>
                 ))}
               </tbody>

@@ -4,12 +4,23 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { Candle } from '../types/trading';
 import { INSTRUMENT_REGISTRY } from './calculations';
-import { readFnoOptionSeries, writeFnoOptionSeries } from './fnoTimeSeriesStore';
+import { listFnoOptionCoverageRanges, readFnoOptionSeries, writeFnoOptionSeries, writeFnoOptionSeriesSegments } from './fnoTimeSeriesStore';
+import { DhanOptionContract, latestDhanOptionMasterStatus, listDhanHistoricalOptionCoverage, readDhanHistoricalOptionRows, readDhanOptionContracts, recordDhanOptionProbe, storeDhanOptionMasterSnapshot } from './dhanHistoricalOptionStore';
+import { dhanAtmStrike, dhanOptionStrikeInterval } from './dhanOptionContractUtils';
+import { getDataFilePath } from './dataDirectory';
+import { getIndexOptionTradingSession, getIndexTradingSession } from './nseTradingSessions';
+import { resolveNseIndexOptionExpiry } from './historicalIndexExpiryCalendar';
+
+export { dhanAtmStrike, dhanOptionStrikeInterval } from './dhanOptionContractUtils';
 
 const DHAN_BASE_URL = 'https://api.dhan.co/v2';
 const SCRIP_MASTER_URL = 'https://images.dhan.co/api-data/api-scrip-master.csv';
-const SESSION_FILE = path.resolve(process.cwd(), 'data', 'dhan_data_session.json');
-const DHAN_DATA_REQUEST_INTERVAL_MS = 300;
+const sessionFile = () => getDataFilePath('dhan_data_session.json');
+// Dhan documents up to 5 Data API requests per second. A 220 ms start
+// interval keeps a little headroom while avoiding the old 300 ms (3.3 rps)
+// ceiling that unnecessarily slowed cold historical downloads.
+const DHAN_DATA_REQUEST_INTERVAL_MS = 220;
+const DHAN_REQUEST_TIMEOUT_MS = 30_000;
 const SUPPORTED_INTERVALS: Record<string, string> = {
   '1m': '1', '5m': '5', '15m': '15', '1h': '60',
   '1d': 'day', '1w': 'day',
@@ -32,13 +43,19 @@ interface DhanInstrument {
 }
 
 let cachedSession: DhanSession | null = null;
-let cachedMaster: { expiresAt: number; records: Record<string, string>[] } | null = null;
+let cachedMaster: { expiresAt: number; records: Record<string, string>[]; capturedAt: string } | null = null;
 let masterLoad: Promise<Record<string, string>[]> | null = null;
+let masterRetryAfter = 0;
+let lastMasterLoadError = '';
 let requestQueue: Promise<void> = Promise.resolve();
 let lastDhanRequestAt = 0;
+let quoteRequestQueue: Promise<void> = Promise.resolve();
+let lastQuoteRequestAt = 0;
 let optionRequestQueue: Promise<void> = Promise.resolve();
 let lastOptionRequestAt = 0;
 let renewalTimer: ReturnType<typeof setTimeout> | null = null;
+const rejectedRollingRequests = new Set<string>();
+const spotHistoryFillQueues = new Map<string, Promise<void>>();
 
 function tokenExpiry(accessToken: string): string | undefined {
   try {
@@ -50,9 +67,9 @@ function tokenExpiry(accessToken: string): string | undefined {
 }
 
 function saveSessionFile(saved: DhanSession): void {
-  fs.mkdirSync(path.dirname(SESSION_FILE), { recursive: true });
-  fs.writeFileSync(SESSION_FILE, JSON.stringify(saved), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(SESSION_FILE, 0o600); } catch { /* host OS may manage permissions */ }
+  const filePath=sessionFile();
+  fs.writeFileSync(filePath, JSON.stringify(saved), { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(filePath, 0o600); } catch { /* host OS may manage permissions */ }
   cachedSession = saved;
 }
 
@@ -62,31 +79,65 @@ function envFingerprint(token: string): string {
 
 function readSavedSession(): DhanSession | null {
   try {
-    const parsed = JSON.parse(fs.readFileSync(SESSION_FILE, 'utf8')) as DhanSession;
+    const parsed = JSON.parse(fs.readFileSync(sessionFile(), 'utf8')) as DhanSession;
     return parsed.clientId && parsed.accessToken
       ? { ...parsed, expiresAt: parsed.expiresAt || tokenExpiry(parsed.accessToken) }
       : null;
   } catch { return null; }
 }
 
-async function paceDhanRequest(): Promise<void> {
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const error = new Error('Historical data request was cancelled.');
+    error.name = 'AbortError';
+    throw error;
+  }
+}
+
+async function paceDhanRequest(signal?: AbortSignal): Promise<void> {
+  throwIfAborted(signal);
   let release!: () => void;
   const turn = new Promise<void>((resolve) => { release = resolve; });
   const previous = requestQueue;
   requestQueue = turn;
-  await previous;
-  // Dhan currently documents a 5 req/sec Data API limit. Stay below that ceiling
-  // while keeping day-by-day rolling-option history practical for backtests.
-  const waitMs = Math.max(0, DHAN_DATA_REQUEST_INTERVAL_MS - (Date.now() - lastDhanRequestAt));
-  if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
-  lastDhanRequestAt = Date.now();
-  release();
+  try {
+    await previous;
+    throwIfAborted(signal);
+    // Dhan currently documents a 5 req/sec Data API limit. Stay below that ceiling
+    // while keeping day-by-day rolling-option history practical for backtests.
+    const waitMs = Math.max(0, DHAN_DATA_REQUEST_INTERVAL_MS - (Date.now() - lastDhanRequestAt));
+    if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    throwIfAborted(signal);
+    lastDhanRequestAt = Date.now();
+  } finally {
+    release();
+  }
+}
+
+async function paceDhanQuoteRequest(signal?: AbortSignal): Promise<void> {
+  throwIfAborted(signal);
+  let release!: () => void;
+  const turn = new Promise<void>((resolve) => { release = resolve; });
+  const previous = quoteRequestQueue;
+  quoteRequestQueue = turn;
+  try {
+    await previous;
+    throwIfAborted(signal);
+    // Dhan's market quote APIs have a separate limit of one request per second.
+    const waitMs = Math.max(0, 1_000 - (Date.now() - lastQuoteRequestAt));
+    if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    throwIfAborted(signal);
+    lastQuoteRequestAt = Date.now();
+  } finally {
+    release();
+  }
 }
 
 function session(): DhanSession | null {
-  if (cachedSession) return cachedSession;
   const clientId = (process.env.DHAN_CLIENT_ID || '').trim();
   const accessToken = (process.env.DHAN_ACCESS_TOKEN || '').trim();
+  if (cachedSession && cachedSession.clientId === clientId && cachedSession.accessToken === accessToken) return cachedSession;
+  if (cachedSession) rejectedRollingRequests.clear();
   const saved = readSavedSession();
   if (clientId && accessToken) {
     const envExpiry = tokenExpiry(accessToken);
@@ -105,10 +156,28 @@ function session(): DhanSession | null {
   return saved;
 }
 
+/** Drop the in-memory session after the server reloads managed .env credentials. */
+export function invalidateDhanSessionCache(): void {
+  cachedSession = null;
+  rejectedRollingRequests.clear();
+  if (renewalTimer) clearTimeout(renewalTimer);
+  renewalTimer = null;
+  scheduleDhanRenewal();
+}
+
 export function isDhanConfigured(): boolean { return Boolean(session()); }
+
+/** Internal server-side credentials for the Dhan market-feed WebSocket. Never return this from an API route. */
+export function getDhanMarketFeedCredentials(): { clientId: string; accessToken: string } | null {
+  const current = session();
+  return current ? { clientId: current.clientId, accessToken: current.accessToken } : null;
+}
 
 export function getDhanSummary() {
   const current = session();
+  const tokenExpiresAt = current?.expiresAt || (current ? tokenExpiry(current.accessToken) : undefined) || null;
+  const expiryMs = tokenExpiresAt ? Date.parse(tokenExpiresAt) : Number.NaN;
+  const tokenExpired = Number.isFinite(expiryMs) && expiryMs <= Date.now();
   return {
     configured: Boolean(current),
     clientId: current ? `${current.clientId.slice(0, 3)}••••${current.clientId.slice(-2)}` : '',
@@ -116,12 +185,22 @@ export function getDhanSummary() {
     credentialSource: current?.savedAt === 'environment' ? '.env'
       : current?.savedAt === 'environment-renewal' ? 'auto-renewed .env token'
       : current ? 'admin settings' : null,
-    tokenExpiresAt: current?.expiresAt || (current ? tokenExpiry(current.accessToken) : undefined) || null,
-    automaticRenewal: Boolean(current && (current.expiresAt || tokenExpiry(current.accessToken))),
+    tokenExpiresAt,
+    tokenExpired,
+    automaticRenewal: Boolean(current && Number.isFinite(expiryMs) && expiryMs > Date.now()),
     apiBaseUrl: DHAN_BASE_URL,
     dataPlanRequired: true,
-    message: current ? 'Dhan credentials are configured.' : 'Subscribe to Dhan Data APIs, then enter your Client ID and Access Token.',
+    message: !current ? 'Subscribe to Dhan Data APIs, then enter your Client ID and Access Token.'
+      : tokenExpired ? 'The configured Dhan access token has expired. Replace it with a fresh token from Dhan Web.'
+      : 'Dhan credentials are configured.',
   };
+}
+
+/** A Dhan auth rejection should stop the rest of a large per-series backfill batch. */
+export function describeDhanAuthenticationFailure(error: unknown): string | null {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!/\bDH-(?:901|808|809|810)\b|Client ID or user generated access token is invalid or expired/i.test(message)) return null;
+  return 'Dhan rejected the configured Client ID or access token. Replace the expired or invalid token in Admin → Data Manager, then retry; no missing candles were supplied by this response.';
 }
 
 export function saveDhanCredentials(clientIdInput: string, tokenInput: string) {
@@ -210,22 +289,32 @@ function authHeaders(): Record<string, string> {
   return { 'access-token': current.accessToken, 'client-id': current.clientId, 'Content-Type': 'application/json', Accept: 'application/json' };
 }
 
-async function dhanPost(endpoint: string, payload: unknown): Promise<any> {
-  await paceDhanRequest();
+async function dhanPost(endpoint: string, payload: unknown, signal?: AbortSignal): Promise<any> {
+  if (endpoint.startsWith('/marketfeed/') || endpoint.startsWith('/optionchain/')) await paceDhanQuoteRequest(signal);
+  else await paceDhanRequest(signal);
   const headers = authHeaders();
   const requestPayload = payload && typeof payload === 'object' && !Array.isArray(payload)
     ? attachDhanClientId(payload as Record<string, unknown>, headers['client-id'])
     : payload;
+  const timeout = new AbortController();
+  const onAbort = () => timeout.abort(signal?.reason);
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => timeout.abort(new Error(`Dhan ${endpoint} request timed out.`)), DHAN_REQUEST_TIMEOUT_MS);
+  try {
   const response = await fetch(`${DHAN_BASE_URL}${endpoint}`, {
-    method: 'POST', headers, body: JSON.stringify(requestPayload),
+    method: 'POST', headers, body: JSON.stringify(requestPayload), signal: timeout.signal,
   });
   const body: any = await response.json().catch(() => null);
   if (!response.ok) {
     const message = body?.remarks || body?.message || body?.errorMessage || JSON.stringify(body || response.statusText);
     if (endpoint === '/charts/rollingoption' && body?.errorCode === 'DH-905') {
+      const request = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
+      const requestSummary = Object.fromEntries(['exchangeSegment','interval','securityId','instrument','expiryFlag','expiryCode','strike','drvOptionType','fromDate','toDate']
+        .filter(key => request[key] !== undefined).map(key => [key, request[key]]));
+      console.error('[Dhan rolling-options rejected request]', JSON.stringify({ status: response.status, errorCode: body.errorCode, request: requestSummary, detail: String(message).slice(0, 240) }));
       throw new Error(
         `Dhan rejected rolling-option history with DH-905 (missing or invalid request input). ` +
-        `Check the selected underlying, expiry, strike, option type, and session availability. No option backtest was calculated.`
+        `Provider detail: ${String(message).slice(0, 240)}. Check the selected underlying, expiry, strike, option type, and session availability. No option backtest was calculated.`
       );
     }
     throw new Error(`Dhan ${endpoint} failed (HTTP ${response.status}${body?.errorCode ? `, ${body.errorCode}` : ''}): ${message}`);
@@ -234,6 +323,41 @@ async function dhanPost(endpoint: string, payload: unknown): Promise<any> {
     throw new Error(`Dhan ${endpoint} failed: ${body?.remarks || body?.message || 'Request rejected.'}`);
   }
   return body;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (timeout.signal.aborted) {
+      const timedOut = new Error(`Dhan ${endpoint} request timed out after ${DHAN_REQUEST_TIMEOUT_MS / 1000} seconds.`);
+      (timedOut as NodeJS.ErrnoException).code = 'ETIMEDOUT';
+      throw timedOut;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+async function dhanPostWithRetry(endpoint: string, payload: unknown, maxAttempts = 4, signal?: AbortSignal): Promise<any> {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    throwIfAborted(signal);
+    try { return await dhanPost(endpoint, payload, signal); }
+    catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      const causeCode=(error as NodeJS.ErrnoException|undefined)?.cause && typeof (error as NodeJS.ErrnoException).cause==='object'
+        ? String(((error as NodeJS.ErrnoException).cause as NodeJS.ErrnoException).code||'') : '';
+      // DNS failures are often transient on workstation/VPN resolvers. Retry
+      // them with the same bounded backoff as fetch/socket failures instead of
+      // immediately declaring the Dhan provider ineligible.
+      const retryable = !['ECONNREFUSED'].includes(causeCode) &&
+        (['ENOTFOUND','EAI_AGAIN','EAI_FAIL','ENODATA'].includes(causeCode) || /HTTP (?:429|500|502|503|504)\b|fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND/i.test(message));
+      if (!retryable || attempt === maxAttempts - 1) throw error;
+      const backoffMs = 500 * 2 ** attempt;
+      await new Promise(resolve => setTimeout(resolve, Math.round(backoffMs * (0.8 + Math.random() * 0.4))));
+      throwIfAborted(signal);
+    }
+  }
+  throw new Error(`Dhan ${endpoint} request failed after retries.`);
 }
 
 export function attachDhanClientId(payload: Record<string, unknown>, clientId: string) {
@@ -265,13 +389,30 @@ function parseCsvLine(line: string): string[] {
   return cells;
 }
 
-async function getScripMaster(): Promise<Record<string, string>[]> {
+async function waitForDhanSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Dhan market-data request timed out.');
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    const onAbort = () => {
+      cleanup();
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Dhan market-data request timed out.'));
+    };
+    signal.addEventListener('abort', onAbort, { once:true });
+    promise.then(value => { cleanup(); resolve(value); }, error => { cleanup(); reject(error); });
+  });
+}
+
+async function getScripMaster(signal?: AbortSignal): Promise<Record<string, string>[]> {
   if (cachedMaster && cachedMaster.expiresAt > Date.now()) return cachedMaster.records;
+  if (Date.now() < masterRetryAfter) throw new Error(lastMasterLoadError || 'Dhan instrument master retry is temporarily delayed.');
   if (!masterLoad) {
     masterLoad = (async () => {
       const controller = new AbortController();
       // Dhan's full instrument master is currently ~27 MB; allow cold starts
-      // enough time to download and parse it on slower environments.
+      // enough time to download and parse it on slower environments. The quote
+      // caller may stop waiting sooner, but this shared cache fill continues so
+      // subsequent feed polls can reuse it instead of restarting the download.
       const timeout = setTimeout(() => controller.abort(), 90000);
       try {
         const response = await fetch(SCRIP_MASTER_URL, { headers: { Accept: 'text/csv' }, signal: controller.signal });
@@ -284,15 +425,273 @@ async function getScripMaster(): Promise<Record<string, string>[]> {
           const values = parseCsvLine(line);
           return Object.fromEntries(headers.map((header, index) => [header, values[index]?.trim() || '']));
         });
-        cachedMaster = { records, expiresAt: Date.now() + 6 * 60 * 60 * 1000 };
+        const optionContracts = records.flatMap((row) => {
+          const parsed = parseDhanOptionMasterRow(row);
+          return parsed.contract ? [parsed.contract] : [];
+        });
+        const capturedAt = new Date().toISOString();
+        cachedMaster = { records, expiresAt: Date.now() + 6 * 60 * 60 * 1000, capturedAt };
+        masterRetryAfter = 0;
+        lastMasterLoadError = '';
+        try {
+          storeDhanOptionMasterSnapshot(createHash('sha256').update(text).digest('hex'), capturedAt, optionContracts);
+        } catch (error) {
+          // Live quote resolution needs the parsed in-memory master, not the
+          // optional historical contract snapshot. A busy SQLite writer must
+          // not make every configured quote symbol appear unresolved.
+          const detail = error instanceof Error ? error.message : 'unknown database error';
+          console.warn('Dhan option-master snapshot persistence failed; continuing with the in-memory master:', detail.slice(0, 180));
+        }
         return records;
+      } catch (error) {
+        lastMasterLoadError = error instanceof Error ? error.message : 'Dhan instrument master could not be loaded.';
+        masterRetryAfter = Date.now() + 30_000;
+        throw error;
       } finally {
         clearTimeout(timeout);
         masterLoad = null;
       }
     })();
   }
-  return masterLoad;
+  return waitForDhanSignal(masterLoad, signal);
+}
+
+export async function getDhanOptionContracts(symbolInput = 'NIFTY', expiryDate?: string): Promise<DhanOptionContract[]> {
+  const symbol = normalizeSymbol(symbolInput);
+  const records = await getScripMaster();
+  const currentContracts = records.flatMap((row): DhanOptionContract[] => {
+    const parsed = parseDhanOptionMasterRow(row, symbol);
+    return parsed.contract ? [parsed.contract] : [];
+  });
+  const archived = readDhanOptionContracts(symbol, expiryDate);
+  const contracts = new Map<string,DhanOptionContract>();
+  for (const item of archived) contracts.set(`${item.expiryDate}|${item.optionType}|${item.strike}`, item);
+  // The freshly downloaded master is authoritative for contracts it currently lists.
+  for (const item of currentContracts) contracts.set(`${item.expiryDate}|${item.optionType}|${item.strike}`, item);
+  return [...contracts.values()]
+    .filter(item => !expiryDate || item.expiryDate === expiryDate)
+    .sort((a,b) => a.expiryDate.localeCompare(b.expiryDate) || a.strike - b.strike || a.optionType.localeCompare(b.optionType));
+}
+
+function normalizeMasterSymbol(value: unknown): string {
+  const raw = String(value || '').toUpperCase().trim().replace(/\.(NS|BO)$/i, '');
+  if (raw === 'NIFTY 50' || raw === 'NIFTY50') return 'NIFTY';
+  if (raw === 'NIFTY BANK' || raw === 'NIFTYBANK') return 'BANKNIFTY';
+  return raw;
+}
+
+function masterRowUnderlying(row: Record<string, string>): string | null {
+  const supported = ['NIFTY','BANKNIFTY','FINNIFTY','MIDCPNIFTY','SENSEX'];
+  const symbolFields = [row.SM_SYMBOL_NAME, row.SEM_TRADING_SYMBOL, row.SEM_CUSTOM_SYMBOL]
+    .map(value => String(value || '').toUpperCase().trim());
+  for (const symbol of supported) {
+    if (symbolFields.some(value => value === symbol || value.startsWith(`${symbol}-`) || value.startsWith(`${symbol} `))) return symbol;
+  }
+  return null;
+}
+
+function parseDhanOptionMasterRow(row: Record<string, string>, requestedSymbol?: string): {
+  contract: DhanOptionContract | null; underlying: string | null; reason: string | null;
+} {
+  const underlying = masterRowUnderlying(row);
+  const symbol = requestedSymbol ? normalizeSymbol(requestedSymbol) : underlying;
+  const exchange = String(row.SEM_EXM_EXCH_ID || '').toUpperCase();
+  const segment = String(row.SEM_SEGMENT || '').toUpperCase();
+  const instrument = String(row.SEM_INSTRUMENT_NAME || '').toUpperCase();
+  const securityId = String(row.SEM_SMST_SECURITY_ID || '').trim();
+  const strike = Number(row.SEM_STRIKE_PRICE);
+  const optionType = String(row.SEM_OPTION_TYPE || '').toUpperCase();
+  const expiryDate = String(row.SEM_EXPIRY_DATE || '').slice(0, 10);
+  const expiryFlag = String(row.SEM_EXPIRY_FLAG || '').toUpperCase();
+  const expectedExchange = symbol === 'SENSEX' ? 'BSE' : 'NSE';
+  let reason: string | null = null;
+  if (!underlying || (symbol && underlying !== symbol)) reason = 'Underlying name does not match this index.';
+  else if (instrument !== 'OPTIDX' || segment !== 'D') reason = `Not an index option row (segment=${segment || 'blank'}, instrument=${instrument || 'blank'}).`;
+  else if (exchange !== expectedExchange) reason = `Wrong exchange for ${symbol} (found ${exchange || 'blank'}).`;
+  else if (!/^\d+$/.test(securityId)) reason = 'Missing or invalid Security ID.';
+  else if (!Number.isFinite(strike) || strike <= 0) reason = 'Missing or invalid strike price.';
+  else if (!/^\d{4}-\d{2}-\d{2}$/.test(expiryDate) || !Number.isFinite(Date.parse(`${expiryDate}T00:00:00Z`))) reason = 'Missing or invalid expiry date.';
+  else if (optionType !== 'CE' && optionType !== 'PE') reason = 'Option type is not CE or PE.';
+  else if (expiryFlag !== 'M' && expiryFlag !== 'W') reason = 'Expiry flag is not M (monthly) or W (weekly).';
+  if (reason || !underlying) return { contract: null, underlying, reason };
+  return { contract: {
+    underlying, securityId, tradingSymbol: String(row.SEM_TRADING_SYMBOL || '').trim(), expiryDate,
+    expiryFlag: expiryFlag as 'M'|'W', optionType: optionType as 'CE'|'PE', strike,
+    exchangeSegment: exchange === 'BSE' ? 'BSE_FNO' : 'NSE_FNO', instrument: 'OPTIDX',
+  }, underlying, reason: null };
+}
+
+export async function getDhanOptionMasterDiagnostics(input: {
+  symbol?: string; selectedDate?: string; spot?: number; strikeInterval?: number;
+  requirements?: Array<{ expiryDate: string | null; optionType: 'CE'|'PE'; strike: number; offset: number }>;
+}) {
+  const symbol = normalizeSymbol(input.symbol || 'NIFTY');
+  const selectedDate = input.selectedDate;
+  const records = await getScripMaster();
+  const parsed = records.map(row => ({ row, ...parseDhanOptionMasterRow(row, symbol) }))
+    .filter(item => item.underlying === symbol || String(item.row.SEM_TRADING_SYMBOL || '').toUpperCase().startsWith(`${symbol}-`));
+  const usable = parsed.flatMap(item => item.contract ? [item.contract] : []);
+  const requiredExpiry = input.requirements?.find(item => item.expiryDate)?.expiryDate;
+  const targetExpiry = requiredExpiry || (selectedDate
+    ? [...new Set(usable.filter(contract => contract.expiryDate >= selectedDate).map(contract => contract.expiryDate))].sort()[0]
+    : undefined);
+  const targetContracts = usable.filter(contract => !targetExpiry || contract.expiryDate === targetExpiry);
+  const interval = input.strikeInterval || dhanOptionStrikeInterval(usable) || 50;
+  const center = Number.isFinite(input.spot) && Number(input.spot) > 0
+    ? dhanAtmStrike(Number(input.spot),interval)
+    : targetContracts.length ? targetContracts[Math.floor(targetContracts.length / 2)].strike : 0;
+  const requirements = new Map((input.requirements || []).map(item => [`${item.expiryDate}|${item.optionType}|${item.strike}`, item]));
+  const sorted = [...parsed].sort((a,b) => {
+    const aContract = a.contract, bContract = b.contract;
+    const aTarget = aContract && (!targetExpiry || aContract.expiryDate === targetExpiry) ? 0 : 1;
+    const bTarget = bContract && (!targetExpiry || bContract.expiryDate === targetExpiry) ? 0 : 1;
+    return aTarget - bTarget || Math.abs((aContract?.strike || 0) - center) - Math.abs((bContract?.strike || 0) - center) ||
+      (aContract?.optionType || '').localeCompare(bContract?.optionType || '');
+  });
+  const examples = sorted.slice(0, 40).map(({ row, contract, reason }) => {
+    const masterKey = contract ? `${contract.expiryDate}|${contract.optionType}|${contract.strike}` : '';
+    const required = contract ? requirements.get(masterKey) : undefined;
+    const mappingStatus = !contract ? 'rejected' : required ? 'exact match' : 'valid, not required for selected date';
+    const mappingReason = reason || (required ? null : selectedDate && contract!.expiryDate > selectedDate
+      ? `Listed contract expires ${contract!.expiryDate}; selected historical session is ${selectedDate}.`
+      : 'Valid master row, but its expiry/strike is not an exact requested contract.');
+    return {
+      tradingSymbol: row.SEM_TRADING_SYMBOL || '', securityId: row.SEM_SMST_SECURITY_ID || '',
+      underlying: contract?.underlying || masterRowUnderlying(row) || row.SM_SYMBOL_NAME || '',
+      strike: Number.isFinite(Number(row.SEM_STRIKE_PRICE)) ? Number(row.SEM_STRIKE_PRICE) : null,
+      expiry: String(row.SEM_EXPIRY_DATE || '').slice(0, 10), optionType: row.SEM_OPTION_TYPE || '',
+      exchangeSegment: `${row.SEM_EXM_EXCH_ID || ''}_${row.SEM_SEGMENT || ''}`,
+      instrument: row.SEM_INSTRUMENT_NAME || '', mappingStatus, rejectionReason: mappingReason,
+    };
+  });
+  return {
+    source: 'Dhan current scrip master', capturedAt: cachedMaster?.capturedAt || new Date().toISOString(), symbol,
+    selectedDate: input.selectedDate || null, rowsShown: examples.length, rowsAvailable: parsed.length,
+    contractCount: usable.length,
+    expiryCoverage: usable.length ? { first: [...usable].map(row => row.expiryDate).sort()[0], last: [...usable].map(row => row.expiryDate).sort().at(-1) } : null,
+    expiredContractIds: usable.filter(contract => contract.expiryDate < new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata'})).length,
+    examples,
+  };
+}
+
+export function resolveDhanOptionContract(contracts: DhanOptionContract[], expiryDate: string, optionType: 'CE' | 'PE', strike: number) {
+  return contracts.find(contract => contract.expiryDate === expiryDate && contract.optionType === optionType && contract.strike === strike) || null;
+}
+
+export function generateDhanStrikeLadder(spot: number, strikeInterval: number, below = 20, above = 20) {
+  if (![spot,strikeInterval].every(Number.isFinite) || spot <= 0 || strikeInterval <= 0 ||
+      !Number.isInteger(below) || !Number.isInteger(above) || below < 0 || above < 0 || below > 100 || above > 100) return [];
+  const atm = dhanAtmStrike(spot,strikeInterval);
+  return Array.from({ length: below + above + 1 }, (_, index) => {
+    const offset = index - below;
+    return { strike: Number((atm + offset * strikeInterval).toFixed(6)), offset };
+  });
+}
+
+export async function fetchDhanIndividualOptionCandles(contract: DhanOptionContract, from: string, to: string, interval: string): Promise<Candle[]> {
+  const apiInterval = SUPPORTED_INTERVALS[interval];
+  if (!apiInterval || apiInterval === 'day') throw new Error(`Dhan individual option history does not support ${interval} candles.`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || from > to) throw new Error('Choose a valid option contract history date range.');
+  const seriesKey = dhanIndividualSeriesCacheKey(contract);
+  const output = new Map<number,Candle>();
+  for (const chunk of dateChunks(from,to,90)) {
+    const cached = readFnoOptionSeries(seriesKey,interval,chunk.from,chunk.to);
+    for (const candle of cached.candles) output.set(candle.timestamp,candle);
+    if (cached.covered) continue;
+    const gaps = missingCalendarRanges(chunk.from,chunk.to,listFnoOptionCoverageRanges(seriesKey,interval));
+    for (const gap of gaps) for (const missingChunk of dateChunks(gap.from,gap.to,90)) {
+      const response = await dhanPostWithRetry('/charts/intraday', {
+        securityId: contract.securityId, exchangeSegment: contract.exchangeSegment, instrument: contract.instrument,
+        interval: apiInterval, oi: false, fromDate: `${missingChunk.from} 09:15:00`, toDate: `${missingChunk.to} 15:30:00`,
+      });
+      const candles = candlesFromResponse(response,interval,contract.tradingSymbol,contract.underlying);
+      for (const candle of candles) output.set(candle.timestamp,candle);
+      if (candles.length) writeFnoOptionSeries(seriesKey,interval,missingChunk.from,missingChunk.to,candles,'dhan-api-v2-individual');
+    }
+  }
+  return [...output.values()].sort((a,b) => a.timestamp-b.timestamp);
+}
+
+export function dhanIndividualSeriesCacheKey(contract: DhanOptionContract) {
+  return `DHAN_INDIVIDUAL_V1:${contract.securityId}:${contract.exchangeSegment}:${contract.instrument}`;
+}
+
+export async function probeDhanOptionContractHistory(contract: DhanOptionContract, date: string) {
+  const current = session();
+  const endpoint = `${DHAN_BASE_URL}/charts/intraday`;
+  const request = { securityId: contract.securityId, exchangeSegment: contract.exchangeSegment, instrument: contract.instrument,
+    interval: '1', oi: false, fromDate: `${date} 09:15:00`, toDate: `${date} 15:30:00` };
+  if (!current) return { contract, endpoint: 'POST /v2/charts/intraday', request, status: null, errorCode: null, message: 'Dhan credentials are not configured.', candleCount: 0, firstTimestamp: null, lastTimestamp: null, ohlcvAvailable: false, sample: null };
+  await paceDhanRequest();
+  let responseStatus: number | null = null;
+  let result: { status: number | null; errorCode: string | null; message: string | null; candleCount: number;
+    firstTimestamp: string | null; lastTimestamp: string | null; ohlcvAvailable: boolean; sample: null | Record<string, number> };
+  try {
+    const response = await fetch(endpoint,{ method:'POST', headers:authHeaders(), body:JSON.stringify(attachDhanClientId(request,current.clientId)) });
+    responseStatus = response.status;
+    const body: any = await response.json().catch(() => null);
+    let candles: Candle[] = [];
+    let parseError: string | null = null;
+    if (response.ok && body?.status !== 'failure' && body?.status !== 'failed') {
+      try { candles = candlesFromResponse(body,'1m',contract.tradingSymbol,contract.underlying); }
+      catch (error) { parseError = error instanceof Error ? error.message : 'Dhan returned an invalid candle response.'; }
+    }
+    const sample = candles[0] ? { open:candles[0].open,high:candles[0].high,low:candles[0].low,close:candles[0].close,volume:candles[0].volume } : null;
+    result = { status:response.status,errorCode:body?.errorCode || null,
+      message:!response.ok || body?.status === 'failure' || body?.status === 'failed'
+        ? body?.remarks || body?.errorMessage || response.statusText
+        : parseError || (candles.length ? null : 'Dhan returned no candles for the full-session probe window.'),
+      candleCount:candles.length,firstTimestamp:candles[0]?.time || null,lastTimestamp:candles.at(-1)?.time || null,
+      ohlcvAvailable:candles.length > 0 && candles.every(candle => [candle.open,candle.high,candle.low,candle.close,candle.volume].every(Number.isFinite)),sample };
+  } catch (error) {
+    result = { status:responseStatus,errorCode:null,message:error instanceof Error ? error.message : 'Dhan feasibility request failed.',
+      candleCount:0,firstTimestamp:null,lastTimestamp:null,ohlcvAvailable:false,sample:null };
+  }
+  const requestLog = { ...request, securityId: contract.securityId };
+  console.info('[Dhan option feasibility]',JSON.stringify({ endpoint:'POST /v2/charts/intraday',request:requestLog,responseStatus:result.status,errorCode:result.errorCode,candleCount:result.candleCount,firstTimestamp:result.firstTimestamp,lastTimestamp:result.lastTimestamp }));
+  recordDhanOptionProbe({ endpoint:'POST /v2/charts/intraday',request:requestLog,status:result.status,errorCode:result.errorCode,message:result.message,candleCount:result.candleCount,contractState:Date.parse(`${contract.expiryDate}T23:59:59+05:30`) < Date.now() ? 'expired' : 'active' });
+  return { contract, endpoint:'POST /v2/charts/intraday', request:requestLog, ...result };
+}
+
+export async function probeDhanRollingOptionHistory(symbol: string, date: string, toDateExclusive?: string, expiryStep: 0|1 = 0, cycle: 'WEEKLY'|'MONTHLY' = 'WEEKLY') {
+  const current = session();
+  const instrument = await resolveDhanInstrument(symbol);
+  const endDate = toDateExclusive || new Date(Date.parse(`${date}T00:00:00Z`)+86400000).toISOString().slice(0,10);
+  const request = buildDhanRollingOptionRequest({ exchangeSegment:instrument.exchange === 'BSE' ? 'BSE_FNO' : 'NSE_FNO',
+    interval:'1',securityId:instrument.securityId,instrument:'OPTIDX',expiry:{expiryFlag:cycle==='MONTHLY'?'MONTH':'WEEK',expiryCode:dhanRollingExpiryCode(expiryStep)},
+    strike:'ATM',optionType:'CE',fromDate:date,toDate:endDate });
+  if (!current) return { endpoint:'POST /v2/charts/rollingoption',request,status:null,errorCode:null,message:'Dhan credentials are not configured.',candleCount:0,firstTimestamp:null,lastTimestamp:null,ohlcvAvailable:false,sample:null };
+  const waitMs = Math.max(0,3000-(Date.now()-lastOptionRequestAt));
+  if (waitMs) await new Promise(resolve => setTimeout(resolve,waitMs));
+  lastOptionRequestAt = Date.now();
+  let status: number | null = null; let errorCode: string | null = null; let message: string | null = null; let candleCount = 0;
+  let firstTimestamp: string | null = null, lastTimestamp: string | null = null, ohlcvAvailable = false;
+  let sample: null | Record<string, number> = null;
+  try {
+    const response = await fetch(`${DHAN_BASE_URL}/charts/rollingoption`,{method:'POST',headers:authHeaders(),body:JSON.stringify(attachDhanClientId(request,current.clientId))});
+    status = response.status;
+    const body: any = await response.json().catch(() => null);
+    errorCode = body?.errorCode || null;
+    if (!response.ok || body?.status === 'failure' || body?.status === 'failed') message = body?.remarks || body?.errorMessage || response.statusText;
+    else {
+      try {
+        const candles = candlesFromResponse(body?.data?.ce,'1m',undefined,symbol);
+        candleCount = candles.length;
+        firstTimestamp = candles[0]?.time || null; lastTimestamp = candles.at(-1)?.time || null;
+        sample = candles[0] ? { open:candles[0].open,high:candles[0].high,low:candles[0].low,close:candles[0].close,volume:candles[0].volume } : null;
+        ohlcvAvailable = candles.length > 0 && candles.every(candle => [candle.open,candle.high,candle.low,candle.close,candle.volume].every(Number.isFinite));
+        if (!candleCount) message = 'Dhan returned no candles for the rolling-options probe window.';
+      } catch (error) { message = error instanceof Error ? error.message : 'Dhan returned an invalid rolling-options response.'; }
+    }
+  } catch (error) { message = error instanceof Error ? error.message : 'Dhan rolling-option probe failed.'; }
+  const requestLog = { ...request };
+  console.info('[Dhan option feasibility]',JSON.stringify({endpoint:'POST /v2/charts/rollingoption',request:requestLog,responseStatus:status,errorCode,candleCount,firstTimestamp,lastTimestamp}));
+  recordDhanOptionProbe({endpoint:'POST /v2/charts/rollingoption',request:requestLog,status,errorCode,message,candleCount,contractState:'rolling'});
+  return {endpoint:'POST /v2/charts/rollingoption',request:requestLog,status,errorCode,message,candleCount,firstTimestamp,lastTimestamp,ohlcvAvailable,sample};
+}
+
+export function getDhanOptionMasterStatus(symbol = 'NIFTY') {
+  return latestDhanOptionMasterStatus(normalizeSymbol(symbol));
 }
 
 function normalizeSymbol(input: string): string {
@@ -302,10 +701,10 @@ function normalizeSymbol(input: string): string {
   return symbol;
 }
 
-export async function resolveDhanInstrument(symbolInput: string): Promise<DhanInstrument> {
+export async function resolveDhanInstrument(symbolInput: string, signal?: AbortSignal): Promise<DhanInstrument> {
   const symbol = normalizeSymbol(symbolInput);
   const symbolAliases = symbol === 'TATAMOTORS' ? new Set([symbol, 'TMCV']) : new Set([symbol]);
-  const records = await getScripMaster();
+  const records = await getScripMaster(signal);
   const matches = records.filter((row) => {
     const exchange = row.SEM_EXM_EXCH_ID;
     const segment = row.SEM_SEGMENT;
@@ -339,24 +738,91 @@ function formatCandleTime(timestamp: number, interval: string): string {
   return `${datePart} ${timePart}`;
 }
 
-function candlesFromResponse(body: any, interval: string, contractSymbol?: string): Candle[] {
+export function filterDhanIntradaySessionCandles(candles: Candle[], interval: string, symbol?: string,
+  dataKind:'SPOT'|'INDEX_OPTIONS'='SPOT',expiryDateForSession?:(date:string)=>string|null): Candle[] {
+  if (interval === '1d' || interval === '1w') return candles;
+  return candles.filter((candle) => {
+    if(symbol){
+      const session=dataKind==='INDEX_OPTIONS'
+        ?getIndexOptionTradingSession(symbol,candle.time.slice(0,10),expiryDateForSession?.(candle.time.slice(0,10)))
+        :getIndexTradingSession(symbol,candle.time.slice(0,10));
+      if((session.kind!=='regular'&&session.kind!=='special')||!session.startTime||!session.endTimeExclusive)return false;
+      const clock=candle.time.slice(-5);
+      return clock>=session.startTime&&clock<session.endTimeExclusive;
+    }
+    const clock = candle.time.slice(-5);
+    return clock >= '09:15' && clock < '15:30';
+  });
+}
+
+export interface DhanCandleParseDiagnostics {
+  providerTimestamps: number;
+  parsedOhlcvCandles: number;
+  invalidOhlcvRows: number;
+  invalidTimestampRows: number;
+  invalidPriceRows: number;
+  invalidVolumeRows: number;
+  inconsistentOhlcRows: number;
+  outOfSessionRows: number;
+  duplicateTimestamps: number;
+  optionalArrayLengthMismatches: string[];
+}
+
+export function parseDhanCandleResponse(body: any, interval: string, contractSymbol?: string, sessionSymbol?: string,
+  dataKind:'SPOT'|'INDEX_OPTIONS'='SPOT',expiryDateForSession?:(date:string)=>string|null): {
+  candles: Candle[]; diagnostics: DhanCandleParseDiagnostics;
+} {
   const payload = body?.data && !Array.isArray(body.data) ? body.data : body;
   const times = payload?.timestamp || payload?.timestamps || [];
   const fields = ['open', 'high', 'low', 'close', 'volume'];
   if (!Array.isArray(times) || !fields.every((field) => Array.isArray(payload?.[field]))) {
-    throw new Error('Dhan returned an invalid candle response (expected timestamp and OHLCV arrays).');
+    const status=String(body?.status||payload?.status||'unknown').slice(0,40);
+    const code=String(body?.errorCode||payload?.errorCode||body?.code||'').slice(0,40);
+    const detail=String(body?.remarks||body?.message||body?.errorMessage||payload?.remarks||payload?.message||'').replace(/[\r\n\t]+/g,' ').slice(0,180);
+    const suffix=[status!=='unknown'?`status ${status}`:'',code?`code ${code}`:'',detail?`detail: ${detail}`:''].filter(Boolean).join(', ');
+    throw new Error(`Dhan candle response did not contain timestamp and OHLCV arrays${suffix?` (${suffix})`:''}. Treating as unavailable; no cache coverage was recorded.`);
   }
-  const count = Math.min(times.length, ...fields.map((field) => payload[field].length));
+  const lengths = { timestamp: times.length, ...Object.fromEntries(fields.map(field => [field, payload[field].length])) };
+  if (fields.some(field => payload[field].length !== times.length)) {
+    const detail = Object.entries(lengths).map(([field, length]) => `${field}=${length}`).join(', ');
+    throw new Error(`Dhan candle response has misaligned required OHLCV arrays (${detail}); refusing to truncate or mark this response covered.`);
+  }
   const candles: Candle[] = [];
-  for (let i = 0; i < count; i++) {
+  let invalidOhlcvRows = 0,invalidTimestampRows=0,invalidPriceRows=0,invalidVolumeRows=0,inconsistentOhlcRows=0;
+  let duplicateTimestamps = 0;
+  const seenTimestamps = new Set<number>();
+  const optionalFields = ['strike', 'spot', 'iv', 'oi'];
+  const optionalArrayLengthMismatches = optionalFields.filter(field => Array.isArray(payload?.[field]) && payload[field].length !== times.length)
+    .map(field => `${field}=${payload[field].length}/${times.length}`);
+  for (let i = 0; i < times.length; i++) {
     const rawTs = Number(times[i]);
     const timestamp = rawTs < 100000000000 ? rawTs * 1000 : rawTs;
     const open = Number(payload.open[i]), high = Number(payload.high[i]);
     const low = Number(payload.low[i]), close = Number(payload.close[i]);
-    if (![timestamp, open, high, low, close].every(Number.isFinite) || close <= 0) continue;
+    const rawVolume=payload.volume[i],volume=Number(rawVolume);
+    if (!Number.isFinite(timestamp) || timestamp <= 0) {
+      invalidTimestampRows++;invalidOhlcvRows++;
+      continue;
+    }
+    if (![open,high,low,close].every(Number.isFinite) || [open,high,low,close].some(price=>price<=0)) {
+      invalidPriceRows++;invalidOhlcvRows++;
+      continue;
+    }
+    if (rawVolume == null || (typeof rawVolume==='string'&&!rawVolume.trim()) || !Number.isFinite(volume) || volume<0) {
+      invalidVolumeRows++;invalidOhlcvRows++;
+      continue;
+    }
+    const epsilon=Math.max(Math.abs(open),Math.abs(high),Math.abs(low),Math.abs(close))*1e-8;
+    if (high+epsilon<Math.max(open,close) || low-epsilon>Math.min(open,close) || high+epsilon<low) {
+      inconsistentOhlcRows++;invalidOhlcvRows++;
+      continue;
+    }
+    if (seenTimestamps.has(timestamp)) duplicateTimestamps++;
+    seenTimestamps.add(timestamp);
+    const time = formatCandleTime(timestamp, interval);
     candles.push({
-      time: formatCandleTime(timestamp, interval), timestamp, open, high, low, close,
-      volume: Number(payload.volume[i]) || 0,
+      time, timestamp, open, high, low, close,
+      volume,
       ...(contractSymbol ? { contractSymbol } : {}),
       ...(Number.isFinite(Number(payload.strike?.[i])) ? { strike: Number(payload.strike[i]) } : {}),
       ...(Number.isFinite(Number(payload.spot?.[i])) ? { underlyingSpot: Number(payload.spot[i]) } : {}),
@@ -364,7 +830,27 @@ function candlesFromResponse(body: any, interval: string, contractSymbol?: strin
       ...(Number.isFinite(Number(payload.oi?.[i])) ? { openInterest: Number(payload.oi[i]) } : {}),
     });
   }
-  return candles.sort((a, b) => a.timestamp - b.timestamp);
+  const sorted = candles.sort((a, b) => a.timestamp - b.timestamp);
+  const sessionCandles = filterDhanIntradaySessionCandles(sorted,interval,sessionSymbol,dataKind,expiryDateForSession);
+  return {
+    candles: sessionCandles,
+    diagnostics: {
+      providerTimestamps: times.length,
+      parsedOhlcvCandles: candles.length,
+      invalidOhlcvRows,
+      invalidTimestampRows,
+      invalidPriceRows,
+      invalidVolumeRows,
+      inconsistentOhlcRows,
+      outOfSessionRows: candles.length - sessionCandles.length,
+      duplicateTimestamps,
+      optionalArrayLengthMismatches,
+    },
+  };
+}
+
+function candlesFromResponse(body: any, interval: string, contractSymbol?: string, sessionSymbol?: string): Candle[] {
+  return parseDhanCandleResponse(body, interval, contractSymbol, sessionSymbol).candles;
 }
 
 export function dateChunks(from: string, to: string, daysPerChunk: number): Array<{ from: string; to: string }> {
@@ -380,44 +866,164 @@ export function dateChunks(from: string, to: string, daysPerChunk: number): Arra
 }
 
 export async function fetchDhanHistoricalCandles(
-  symbol: string, interval: string, from: string, to: string
+  symbol: string, interval: string, from: string, to: string, signal?: AbortSignal,
+  onChunk?: (range: { from: string; to: string }, candles: Candle[]) => void
 ): Promise<Candle[]> {
   const instrument = await resolveDhanInstrument(symbol);
   const apiInterval = SUPPORTED_INTERVALS[interval];
   if (!apiInterval) throw new Error(`Dhan history does not support ${interval}.`);
   const intraday = interval !== '1d' && interval !== '1w';
-  const chunks = dateChunks(from, to, intraday ? 30 : 365);
+  // Dhan's intraday chart endpoint documents up to 90 days per request; using
+  // 30-day chunks multiplied spot-history calls without improving safety.
+  const chunks = dateChunks(from, to, intraday ? 90 : 365);
   const candles: Candle[] = [];
   for (const chunk of chunks) {
+    throwIfAborted(signal);
     const endpoint = intraday ? '/charts/intraday' : '/charts/historical';
-    const payload = await dhanPost(endpoint, {
+    const firstSession=getIndexTradingSession(symbol,chunk.from),lastSession=getIndexTradingSession(symbol,chunk.to);
+    const fromClock=firstSession.kind==='special'?firstSession.startTime||'09:15':'09:15';
+    const toClock=lastSession.kind==='special'?lastSession.endTimeExclusive||'15:30':'15:30';
+    const payload = await dhanPostWithRetry(endpoint, {
       securityId: instrument.securityId,
       exchangeSegment: instrument.exchangeSegment,
       instrument: instrument.instrument,
       ...(intraday ? { interval: apiInterval, oi: false } : { expiryCode: 0, oi: false }),
-      fromDate: intraday ? `${chunk.from} 09:15:00` : chunk.from,
-      toDate: intraday ? `${chunk.to} 15:30:00` : new Date(new Date(`${chunk.to}T00:00:00Z`).getTime() + 86400000).toISOString().slice(0, 10),
-    });
-    candles.push(...candlesFromResponse(payload, interval));
+      fromDate: intraday ? `${chunk.from} ${fromClock}:00` : chunk.from,
+      toDate: intraday ? `${chunk.to} ${toClock}:00` : new Date(new Date(`${chunk.to}T00:00:00Z`).getTime() + 86400000).toISOString().slice(0, 10),
+    }, 4, signal);
+    const chunkCandles = candlesFromResponse(payload, interval,undefined,symbol)
+      .filter((candle) => candle.time.slice(0, 10) >= chunk.from && candle.time.slice(0, 10) <= chunk.to);
+    candles.push(...chunkCandles);
+    onChunk?.(chunk, chunkCandles);
   }
   const unique = new Map(candles.map((candle) => [candle.timestamp, candle]));
   return [...unique.values()].sort((a, b) => a.timestamp - b.timestamp);
 }
 
-function dhanExpiry(leg: any): { expiryFlag: 'WEEK' | 'MONTH'; expiryCode: number } {
+/** Persistent SQLite cache for completed underlying history used by repeat option backtests. */
+export async function fetchDhanHistoricalCandlesCached(
+  symbol: string, interval: string, from: string, to: string, signal?: AbortSignal
+): Promise<Candle[]> {
+  const key=`DHAN_SPOT:${normalizeSymbol(symbol)}|${interval.toLowerCase()}|${from}|${to}`;
+  const previous=spotHistoryFillQueues.get(key)||Promise.resolve();
+  let release!:()=>void;
+  const turn=new Promise<void>(resolve=>{release=resolve;});
+  const queued=previous.then(()=>turn);
+  spotHistoryFillQueues.set(key,queued);
+  void queued.then(()=>{if(spotHistoryFillQueues.get(key)===queued)spotHistoryFillQueues.delete(key);});
+  try {
+    await waitForSpotHistoryTurn(previous,signal);
+    return await fetchDhanHistoricalCandlesCachedUnlocked(symbol,interval,from,to,signal);
+  } finally { release(); }
+}
+
+function waitForSpotHistoryTurn(previous:Promise<void>,signal?:AbortSignal):Promise<void>{
+  if(!signal)return previous;
+  throwIfAborted(signal);
+  return new Promise((resolve,reject)=>{
+    const cleanup=()=>signal.removeEventListener('abort',onAbort);
+    const onAbort=()=>{cleanup();reject(Object.assign(new Error('Historical data request was cancelled.'),{name:'AbortError'}));};
+    signal.addEventListener('abort',onAbort,{once:true});
+    previous.then(()=>{cleanup();try{throwIfAborted(signal);resolve();}catch(error){reject(error);}},error=>{cleanup();reject(error);});
+  });
+}
+
+async function fetchDhanHistoricalCandlesCachedUnlocked(
+  symbol: string, interval: string, from: string, to: string, signal?: AbortSignal
+): Promise<Candle[]> {
+  throwIfAborted(signal);
+  const cacheKey = `DHAN_SPOT:${normalizeSymbol(symbol)}`;
+  const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const cached = readFnoOptionSeries(cacheKey, interval, from, to);
+  if (cached.covered && to < todayIst) return filterDhanIntradaySessionCandles(cached.candles,interval,symbol);
+  const result = new Map(filterDhanIntradaySessionCandles(cached.candles,interval,symbol).map(candle => [candle.timestamp, candle]));
+  const completedTo = to < todayIst ? to : new Date(Date.parse(`${todayIst}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
+  if (from <= completedTo) {
+    const ranges = listFnoOptionCoverageRanges(cacheKey, interval);
+    for (const gap of missingCalendarRanges(from, completedTo, ranges)) {
+      throwIfAborted(signal);
+      const downloaded = await fetchDhanHistoricalCandles(symbol, interval, gap.from, gap.to, signal, (chunk, chunkCandles) => {
+        for (const candle of chunkCandles) result.set(candle.timestamp, candle);
+        // Commit every successful provider chunk so a later cancellation or
+        // network failure does not discard already completed historical work.
+        if (chunkCandles.length) writeFnoOptionSeries(cacheKey, interval, chunk.from, chunk.to, chunkCandles, 'dhan-api-v2-spot');
+      });
+      for (const candle of downloaded) result.set(candle.timestamp, candle);
+      // An empty response is not evidence that market data coverage is complete.
+      if (downloaded.length) writeFnoOptionSeries(cacheKey, interval, gap.from, gap.to, downloaded, 'dhan-api-v2-spot');
+    }
+  }
+  const liveFrom = from > completedTo ? from : new Date(Date.parse(`${completedTo}T00:00:00Z`) + 86400000).toISOString().slice(0, 10);
+  if (liveFrom <= to) {
+    for (const candle of await fetchDhanHistoricalCandles(symbol, interval, liveFrom, to, signal)) result.set(candle.timestamp, candle);
+  }
+  return filterDhanIntradaySessionCandles([...result.values()].filter(candle => candle.time.slice(0, 10) >= from && candle.time.slice(0, 10) <= to)
+    .sort((a,b) => a.timestamp-b.timestamp),interval,symbol);
+}
+
+/** Rolling-options uses 1-based expiry codes; other Dhan endpoints have separate enums. */
+export function dhanRollingExpiryCode(expiryStep: 0|1|2): 1|2|3 {
+  if (expiryStep !== 0 && expiryStep !== 1 && expiryStep !== 2) throw new Error('Dhan rolling-options expiry step must be near (0), next (1), or far (2).');
+  return (expiryStep + 1) as 1|2|3;
+}
+
+function missingCalendarRanges(from: string, to: string, covered: Array<{from:string;to:string}>) {
+  const ranges: Array<{from:string;to:string}> = [];
+  let cursor = Date.parse(`${from}T00:00:00Z`);
+  const end = Date.parse(`${to}T00:00:00Z`);
+  for (const range of [...covered].sort((a,b)=>a.from.localeCompare(b.from))) {
+    const rangeStart = Date.parse(`${range.from}T00:00:00Z`), rangeEnd = Date.parse(`${range.to}T00:00:00Z`);
+    if (!Number.isFinite(rangeStart) || !Number.isFinite(rangeEnd) || rangeEnd < cursor || rangeStart > end) continue;
+    if (rangeStart > cursor) ranges.push({from:new Date(cursor).toISOString().slice(0,10),to:new Date(Math.min(end,rangeStart-86400000)).toISOString().slice(0,10)});
+    cursor = Math.max(cursor, rangeEnd + 86400000);
+    if (cursor > end) break;
+  }
+  if (cursor <= end) ranges.push({from:new Date(cursor).toISOString().slice(0,10),to});
+  return ranges;
+}
+
+function dhanExpiry(leg: any): { expiryFlag: 'WEEK' | 'MONTH'; expiryCode: 1|2 } {
   const expiry = String(leg?.expiryType || leg?.expiry || 'CURRENT_WEEKLY').trim().toUpperCase();
+  if (!['CURRENT_WEEKLY','NEXT_WEEKLY','CURRENT_MONTHLY','NEXT_MONTHLY'].includes(expiry)) throw new Error(`Unsupported Dhan rolling-options expiry selection: ${expiry || '(empty)'}.`);
   const monthly = expiry.includes('MONTH');
   const next = expiry.startsWith('NEXT_') || expiry === 'NEXT';
-  // Rolling-option history uses 1=near/current, 2=next, 3=far; other Dhan
-  // chart endpoints use a different 0-based expiry enum.
-  const expiryCode = next ? 2 : 1;
+  const expiryCode = dhanRollingExpiryCode(next ? 1 : 0) as 1|2;
   return { expiryFlag: monthly ? 'MONTH' : 'WEEK', expiryCode };
+}
+
+export function dhanRollingSeriesCacheKey(symbolInput: string, cycle: 'WEEKLY'|'MONTHLY', optionType: 'CE'|'PE', offset: number, expiryStep: 0|1 = 0) {
+  const expiry = cycle === 'WEEKLY' ? { expiryFlag:'WEEK',expiryCode:expiryStep } : { expiryFlag:'MONTH',expiryCode:expiryStep };
+  const strike = offset === 0 ? 'ATM' : `ATM${offset > 0 ? '+' : ''}${offset}`;
+  return `DHAN_SESSION_V6:${normalizeSymbol(symbolInput)}:${expiry.expiryFlag}:${expiry.expiryCode}:${strike}:${optionType}`;
+}
+
+export function groupDhanTradingDateRanges(inputDates: readonly string[], maxCalendarDays = 2): Array<{ from: string; to: string; sessions: string[] }> {
+  const dates = [...new Set(inputDates)].filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort();
+  const groups: Array<{ from: string; to: string; sessions: string[] }> = [];
+  const limit=Math.max(1,Math.floor(maxCalendarDays));
+  let current:string[]=[];
+  for(const date of dates){
+    const first=current[0];
+    if(first&&Date.parse(`${date}T00:00:00Z`)-Date.parse(`${first}T00:00:00Z`) >= limit*86400000){
+      groups.push({from:first,to:current.at(-1)!,sessions:current});current=[];
+    }
+    current.push(date);
+  }
+  if(current.length){const first=current[0];groups.push({from:first,to:current.at(-1)!,sessions:current});}
+  return groups;
 }
 
 function dhanStrike(leg: any, maxOffset: number): string {
   const criterion = String(leg.strikeSelection || leg.strikeCriteria || 'ATM').toUpperCase();
-  if (criterion === 'ATM') return 'ATM';
+  if (/^ATM(?:[+-]\d+)?$/.test(criterion)) {
+    const match = criterion.match(/^ATM([+-])(\d+)$/);
+    if (!match) return 'ATM';
+    const count = Number(match[2]);
+    if (count > maxOffset) throw new Error(`Dhan rolling option history supports a maximum ATM offset of ${maxOffset} for this instrument.`);
+    return `${criterion.startsWith('ATM-') ? 'ATM-' : 'ATM+'}${count}`;
+  }
   if (criterion === 'STRIKE_TYPE') throw new Error('Select an explicit ATM, ITM, or OTM strike. Dhan rolling history does not infer absolute strike selection.');
+  if (criterion === 'POINTS_OFFSET') throw new Error('Exact strike history requires stored contract candles; Dhan rolling history only supports ATM, ITM, or OTM offsets.');
   if (criterion === 'PREMIUM_CLOSEST' || criterion === 'DELTA_CLOSEST') {
     throw new Error(`Dhan rolling option history cannot select ${criterion} by historical premium/delta. Choose ATM, ITM, or OTM strike criteria; no premium proxy was used.`);
   }
@@ -426,7 +1032,7 @@ function dhanStrike(leg: any, maxOffset: number): string {
   const itm = criterion.startsWith('ITM');
   const count = Math.max(1, Number(criterion.match(/\d+/)?.[0] || 1));
   if (count > maxOffset) throw new Error(`Dhan rolling option history supports a maximum ATM offset of ${maxOffset} for this instrument.`);
-  const positiveOffset = (put && itm) || (!put && !itm);
+  const positiveOffset = itm ? put : !put;
   return `ATM${positiveOffset ? '+' : '-'}${count}`;
 }
 
@@ -435,14 +1041,20 @@ export function buildDhanRollingOptionRequest(params: {
   expiry: { expiryFlag: 'WEEK' | 'MONTH'; expiryCode: number }; strike: string;
   optionType: 'CE' | 'PE'; fromDate: string; toDate: string;
 }) {
+  const validDate=(value:string)=>{const parsed=Date.parse(`${value}T00:00:00Z`);return /^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(parsed)&&new Date(parsed).toISOString().slice(0,10)===value;};
+  if (!params.exchangeSegment || !String(params.securityId).trim() || !params.instrument || !['WEEK','MONTH'].includes(params.expiry.expiryFlag) ||
+      ![1,2,3].includes(params.expiry.expiryCode) || !/^ATM(?:[+-]\d+)?$/.test(params.strike) || !['CE','PE'].includes(params.optionType) ||
+      !validDate(params.fromDate) || !validDate(params.toDate) || params.fromDate > params.toDate ||
+      !Number.isFinite(Number(params.interval)) || Number(params.interval) <= 0) {
+    throw new Error('Invalid Dhan rolling-options request: validate instrument, WEEK/MONTH expiry, expiryCode 1–3, ATM strike, option side, interval, and date range.');
+  }
   return {
     exchangeSegment: params.exchangeSegment,
     interval: Number(params.interval),
     securityId: String(params.securityId),
     instrument: params.instrument,
     expiryFlag: params.expiry.expiryFlag,
-    // Rolling-options expiry codes are 1=near, 2=next, 3=far (unlike
-    // the 0-based enum used by Dhan's other historical chart endpoints).
+    // Support-confirmed rolling-options mapping: 1=near, 2=next, 3=far.
     expiryCode: Number(params.expiry.expiryCode),
     strike: params.strike,
     drvOptionType: params.optionType === 'CE' ? 'CALL' : 'PUT',
@@ -453,8 +1065,12 @@ export function buildDhanRollingOptionRequest(params: {
 }
 
 export async function fetchDhanExpiredOptionCandles(
-  symbol: string, leg: any, from: string, to: string, interval: string, tradingDates: readonly string[]
+  symbol: string, leg: any, from: string, to: string, interval: string, tradingDates: readonly string[], signal?: AbortSignal,
+  expectedCandles?: readonly Pick<Candle, 'time'|'timestamp'>[],
+  onProgress?: (progress: { completed: number; total: number; from: string; to: string }) => void,
+  onCandles?: (batch: { from: string; to: string; candles: Candle[]; diagnostics: DhanCandleParseDiagnostics }) => void
 ): Promise<Candle[]> {
+  throwIfAborted(signal);
   const apiInterval = SUPPORTED_INTERVALS[interval];
   if (!apiInterval || apiInterval === 'day') throw new Error(`Dhan rolling option endpoint does not support ${interval} candles.`);
   const expiry = dhanExpiry(leg);
@@ -466,73 +1082,150 @@ export async function fetchDhanExpiredOptionCandles(
   if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || from > to) {
     throw new Error('Select a valid F&O history date range. The start date must be on or before the end date.');
   }
-  // Version the key because this cache now marks verified per-session reads;
-  // older range-level records can have incomplete coverage from provider errors.
-  const seriesKey = `DHAN_SESSION_V3:${normalizedSymbol}:${expiry.expiryFlag}:${expiry.expiryCode}:${strike}:${type}`;
-  const cached = readFnoOptionSeries(seriesKey, interval, from, to);
-  if (cached.covered) return cached.candles;
+  // Version the key because earlier cache records were filled using only one
+  // of the sessions returned by Dhan's inclusive two-date response.
+  const side = type as 'CE'|'PE';
+  const cycle = expiry.expiryFlag === 'WEEK' ? 'WEEKLY' : 'MONTHLY';
+  const offsetMatch = strike.match(/^ATM([+-])(\d+)$/);
+  const offset = offsetMatch ? Number(offsetMatch[2]) * (offsetMatch[1] === '-' ? -1 : 1) : 0;
+  const expiryStep: 0|1 = String(leg.expiryType || '').startsWith('NEXT_') ? 1 : 0;
+  const seriesKey = dhanRollingSeriesCacheKey(normalizedSymbol,cycle,side,offset,expiryStep);
   const instrument = await resolveDhanInstrument(symbol);
-  // Dhan's published endpoint allows 30 days per request, but the live API is
-  // currently returning DH-905 for valid multi-day windows. Query only exchange
-  // sessions from underlying candles so non-trading days are never requested.
-  // Persist each day immediately; partial downloads can resume from the cache.
   const sessions = [...new Set(tradingDates)]
     .filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date) && date >= from && date <= to)
     .sort();
   const rangeStart = Date.parse(`${from}T00:00:00.000Z`);
   const rangeEnd = Date.parse(`${to}T23:59:59.999Z`);
-  const candles: Candle[] = [];
-  const sessionsPerBatch = 4;
-  for (let start = 0; start < sessions.length; start += sessionsPerBatch) {
-    const batch = sessions.slice(start, start + sessionsPerBatch);
-    const candlesBySession = await Promise.all(batch.map(async (date) => {
-      const cachedDay = readFnoOptionSeries(seriesKey, interval, date, date);
-      if (cachedDay.covered) return cachedDay.candles;
-      const payload = await dhanPost('/charts/rollingoption', buildDhanRollingOptionRequest({
-        exchangeSegment: instrument.exchange === 'BSE' ? 'BSE_FNO' : 'NSE_FNO',
-        interval: apiInterval,
-        securityId: String(instrument.securityId),
-        instrument: instrument.instrument === 'INDEX' ? 'OPTIDX' : 'OPTSTK',
-        expiry, strike, optionType: type,
-        fromDate: date,
-        toDate: new Date(Date.parse(`${date}T00:00:00Z`) + 86400000).toISOString().slice(0, 10),
-      }));
-      const side = type === 'CE' ? 'ce' : 'pe';
-      const sideData = payload?.data?.[side];
-      const dayCandles = sideData
-        ? candlesFromResponse(sideData, interval, seriesKey).filter((candle) =>
-          candle.timestamp >= rangeStart && candle.timestamp <= rangeEnd &&
-          candle.time.slice(0, 10) === date
-        )
-        : [];
-      writeFnoOptionSeries(seriesKey, interval, date, date, dayCandles, 'dhan-api-v2');
-      return dayCandles;
-    }));
-    candles.push(...candlesBySession.flat());
+  // Read the cached window and coverage index once. Opening SQLite once per
+  // trading session made warm multi-month/year backtests spend most of their
+  // preparation time on connection and schema setup.
+  const cachedWindow=readFnoOptionSeries(seriesKey,interval,from,to);
+  const normalizedRows=onCandles?readDhanHistoricalOptionRows({underlying:normalizedSymbol,from,to,interval,offsets:[offset],optionTypes:[side],expiryCycle:cycle,expiryStep}):[];
+  const normalizedCandles:Candle[]=normalizedRows.map(row=>({time:row.time,timestamp:row.timestamp,open:row.open,high:row.high,low:row.low,close:row.close,volume:row.volume,
+    contractSymbol:row.providerContractId||`DHAN_ROLLING:${cycle}:${expiryStep}:${side}:${offset}`,expiryDate:row.expiryDate,strike:row.strike,
+    underlyingSpot:row.underlyingSpot,...(row.impliedVolatilityPercent!==undefined?{iv:row.impliedVolatilityPercent}:{})}));
+  const coverageRanges=onCandles
+    ? [...listFnoOptionCoverageRanges(seriesKey,interval),...listDhanHistoricalOptionCoverage({underlying:normalizedSymbol,interval,expiryCycle:cycle,expiryStep,optionType:side,atmOffset:offset})]
+    : listFnoOptionCoverageRanges(seriesKey,interval);
+  const expectedTimestampsByDate=new Map<string,Set<number>>();
+  for(const candle of expectedCandles||[]){
+    const date=candle.time.slice(0,10);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!sessions.includes(date))continue;
+    const timestamps=expectedTimestampsByDate.get(date)||new Set<number>();
+    timestamps.add(candle.timestamp);
+    expectedTimestampsByDate.set(date,timestamps);
   }
-  const unique = [...new Map(candles.map((candle) => [candle.timestamp, candle])).values()].sort((a, b) => a.timestamp - b.timestamp);
-  writeFnoOptionSeries(seriesKey, interval, from, to, unique, 'dhan-api-v2');
+  const cachedTimestampsByDate=new Map<string,Set<number>>();
+  for(const candle of [...cachedWindow.candles,...normalizedCandles]){
+    const date=candle.time.slice(0,10);
+    const timestamps=cachedTimestampsByDate.get(date)||new Set<number>();
+    timestamps.add(candle.timestamp);
+    cachedTimestampsByDate.set(date,timestamps);
+  }
+  const cachedDates=new Set(sessions.filter(date=>{
+    const covered=coverageRanges.some(range=>range.from<=date&&range.to>=date);
+    if(!covered)return false;
+    const expected=expectedTimestampsByDate.get(date);
+    if(!expected?.size)return true;
+    const present=cachedTimestampsByDate.get(date);
+    return Boolean(present&&[...expected].every(timestamp=>present.has(timestamp)));
+  }));
+  // Keep partial cached bars available while re-fetching incomplete sessions.
+  const candles: Candle[] = [...new Map([...cachedWindow.candles,...normalizedCandles]
+    .filter(candle=>sessions.includes(candle.time.slice(0,10))).map(candle=>[candle.timestamp,candle])).values()];
+  const missingDates = sessions.filter(date => !cachedDates.has(date));
+  // Dhan can return DH-905 for multi-session rolling-option backfills even
+  // inside its documented 30-day range. Start with one trading session per
+  // request so a provider rejection cannot hold an entire month task open.
+  const ranges = groupDhanTradingDateRanges(missingDates,1);
+  const fetchRange=async(range:{from:string;to:string;sessions:string[]})=>{
+    throwIfAborted(signal);
+    const toDate=range.sessions.length>1?range.to:new Date(Date.parse(`${range.from}T00:00:00Z`)+86400000).toISOString().slice(0,10);
+    const request=buildDhanRollingOptionRequest({exchangeSegment:instrument.exchange==='BSE'?'BSE_FNO':'NSE_FNO',interval:apiInterval,
+      securityId:String(instrument.securityId),instrument:instrument.instrument==='INDEX'?'OPTIDX':'OPTSTK',expiry,strike,optionType:type,
+      fromDate:range.from,toDate});
+    const key=JSON.stringify(request);
+    if(rejectedRollingRequests.has(key))throw new Error('Dhan previously rejected this exact rolling-options request with DH-905 in this server session; duplicate invalid request suppressed.');
+    let payload:any;
+    try{payload=await dhanPostWithRetry('/charts/rollingoption',request,4,signal);}
+    catch(error){
+      const detail=error instanceof Error?error.message:String(error);
+      if(/DH-905/i.test(detail)){
+        if(rejectedRollingRequests.size>=500)rejectedRollingRequests.clear();
+        rejectedRollingRequests.add(key);
+        recordDhanOptionProbe({endpoint:'POST /v2/charts/rollingoption',request,status:400,errorCode:'DH-905',
+          message:`Provider rejected rolling-history window ${range.from} through ${range.to}.`,candleCount:0,contractState:'rolling'});
+      }
+      throw error;
+    }
+    const sideData=payload?.data?.[type==='CE'?'ce':'pe'];
+    const parsed=sideData?parseDhanCandleResponse(sideData,interval,seriesKey,normalizedSymbol,'INDEX_OPTIONS',date=>
+      resolveNseIndexOptionExpiry(date,normalizedSymbol,cycle,expiryStep)?.expiryDate||null):{
+      candles:[],diagnostics:{providerTimestamps:0,parsedOhlcvCandles:0,invalidOhlcvRows:0,invalidTimestampRows:0,invalidPriceRows:0,
+        invalidVolumeRows:0,inconsistentOhlcRows:0,outOfSessionRows:0,duplicateTimestamps:0,optionalArrayLengthMismatches:[]},
+    };
+    const returned=parsed.candles;
+    const rangeCandles:Candle[]=[];
+    const sessionWrites:Array<{rangeFrom:string;rangeTo:string;candles:Candle[]}>=[];
+    for(const date of range.sessions){
+      const dayCandles=returned.filter(candle=>candle.time.slice(0,10)===date&&candle.timestamp>=rangeStart&&candle.timestamp<=rangeEnd);
+      if(dayCandles.length)sessionWrites.push({rangeFrom:date,rangeTo:date,candles:dayCandles});
+      rangeCandles.push(...dayCandles);candles.push(...dayCandles);
+    }
+    if(onCandles)onCandles({from:range.from,to:range.to,candles:rangeCandles,diagnostics:parsed.diagnostics});
+    else if(sessionWrites.length)writeFnoOptionSeriesSegments(seriesKey,interval,sessionWrites,'dhan-api-v2');
+  };
+  for (let rangeIndex=0;rangeIndex<ranges.length;rangeIndex++) {
+    const range=ranges[rangeIndex];
+    throwIfAborted(signal);
+    onProgress?.({completed:rangeIndex,total:ranges.length,from:range.from,to:range.to});
+    try{await fetchRange(range);}
+    catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if(range.sessions.length<2||!(/DH-905|missing or invalid request/i.test(detail)))throw error;
+      for(const smaller of groupDhanTradingDateRanges(range.sessions,2)){
+        try{await fetchRange(smaller);}
+        catch(smallerError){
+          const smallerDetail=smallerError instanceof Error?smallerError.message:String(smallerError);
+          if(smaller.sessions.length<2||!(/DH-905|missing or invalid request/i.test(smallerDetail)))throw smallerError;
+          for(const single of groupDhanTradingDateRanges(smaller.sessions,1))await fetchRange(single);
+        }
+      }
+    }
+    onProgress?.({completed:rangeIndex+1,total:ranges.length,from:range.from,to:range.to});
+  }
+  const unique = [...new Map(candles.filter(candle => candle.timestamp >= rangeStart && candle.timestamp <= rangeEnd)
+    .map(candle => [candle.timestamp, candle])).values()].sort((a, b) => a.timestamp - b.timestamp);
   return unique;
 }
 
 export async function fetchDhanQuotes() {
+  const requestSignal = AbortSignal.timeout(10_000);
   const resolved = await Promise.allSettled(Object.keys(INSTRUMENT_REGISTRY).map(async (symbol) => ({
-    meta: INSTRUMENT_REGISTRY[symbol], instrument: await resolveDhanInstrument(symbol),
+    meta: INSTRUMENT_REGISTRY[symbol], instrument: await resolveDhanInstrument(symbol, requestSignal),
   })));
   const instruments = resolved.flatMap((item) => item.status === 'fulfilled' ? [item.value] : []);
-  if (!instruments.length) throw new Error('Dhan instrument master could not resolve any configured quote symbols.');
+  if (!instruments.length) {
+    const reasons = [...new Set(resolved.flatMap((item) => item.status === 'rejected'
+      ? [item.reason instanceof Error ? item.reason.message : String(item.reason)] : []))].slice(0, 3);
+    throw new Error(`Dhan could not resolve configured quote instruments${reasons.length ? `: ${reasons.join(' | ')}` : '.'}`);
+  }
   const grouped: Record<string, number[]> = {};
   for (const { instrument } of instruments) {
     (grouped[instrument.exchangeSegment] ||= []).push(Number(instrument.securityId));
   }
-  const payload = await dhanPost('/marketfeed/ohlc', grouped);
+  const payload = await dhanPost('/marketfeed/ohlc', grouped, requestSignal);
   const data = payload?.data || {};
   return instruments.flatMap(({ meta, instrument }) => {
     const quote = data?.[instrument.exchangeSegment]?.[instrument.securityId];
     const ohlc = quote?.ohlc;
     const lastPrice = Number(quote?.last_price);
     const open = Number(ohlc?.open), high = Number(ohlc?.high), low = Number(ohlc?.low), prevClose = Number(ohlc?.close);
-    if (![lastPrice, open, high, low, prevClose].every(Number.isFinite) || lastPrice <= 0 || open <= 0 || high <= 0 || low <= 0 || prevClose <= 0) return [];
+    // Dhan returns a valid last price with zero OHLC fields while the exchange
+    // is closed / before the session opens. Preserve that last price instead
+    // of discarding every instrument; zero OHLC remains explicitly unavailable.
+    if (![lastPrice, prevClose].every(Number.isFinite) || lastPrice <= 0 || prevClose <= 0 ||
+        ![open, high, low].every(Number.isFinite)) return [];
     const change = Number((lastPrice - prevClose).toFixed(2));
     return [{
       symbol: instrument.symbol, name: meta.name, segment: meta.segment,
@@ -542,6 +1235,31 @@ export async function fetchDhanQuotes() {
       updatedAt: new Date().toISOString(), source: 'dhan-api-v2',
     }];
   });
+}
+
+/** Resolve the same canonical underlyings used by the REST quote snapshot for persistent WebSocket subscriptions. */
+export async function resolveDhanLiveQuoteInstruments(signal?: AbortSignal): Promise<Array<{
+  symbol: string; name: string; segment: string; lotSize: number; strikeStep: number;
+  exchangeSegment: string; securityId: string;
+}>> {
+  const resolved = await Promise.allSettled(Object.keys(INSTRUMENT_REGISTRY).map(async (symbol) => ({
+    meta: INSTRUMENT_REGISTRY[symbol], instrument: await resolveDhanInstrument(symbol, signal),
+  })));
+  const result = resolved.flatMap((item) => item.status === 'fulfilled' ? [{
+    symbol: item.value.instrument.symbol,
+    name: item.value.meta.name,
+    segment: item.value.meta.segment,
+    lotSize: item.value.meta.lotSize,
+    strikeStep: item.value.meta.strikeStep,
+    exchangeSegment: item.value.instrument.exchangeSegment,
+    securityId: String(item.value.instrument.securityId),
+  }] : []);
+  if (!result.length) {
+    const reasons = [...new Set(resolved.flatMap((item) => item.status === 'rejected'
+      ? [item.reason instanceof Error ? item.reason.message : String(item.reason)] : []))].slice(0, 3);
+    throw new Error(`Dhan could not resolve configured quote instruments${reasons.length ? `: ${reasons.join(' | ')}` : '.'}`);
+  }
+  return result;
 }
 
 export interface LiveOptionQuote {
@@ -580,7 +1298,9 @@ export async function fetchDhanOptionExpiries(symbol: string): Promise<string[]>
 }
 
 export async function fetchDhanOptionChain(symbol: string, expiry: string): Promise<{
-  symbol: string; expiry: string; underlyingPrice: number; quotes: LiveOptionQuote[]; updatedAt: string;
+  symbol: string; expiry: string; underlyingPrice: number; quotes: LiveOptionQuote[];
+  /** Server receipt time, not the exchange quote time: the REST option-chain payload has no quote timestamp. */
+  receivedAt: string; updatedAt: string; timestampQuality: 'RESPONSE_RECEIVED_ONLY';
 }> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(expiry) || !Number.isFinite(Date.parse(`${expiry}T00:00:00Z`))) {
     throw new Error('Select a valid option expiry date.');
@@ -615,7 +1335,9 @@ export async function fetchDhanOptionChain(symbol: string, expiry: string): Prom
       });
     }
   }
-  return { symbol: instrument.symbol, expiry, underlyingPrice, quotes, updatedAt: new Date().toISOString() };
+  const receivedAt = new Date().toISOString();
+  return { symbol: instrument.symbol, expiry, underlyingPrice, quotes, receivedAt, updatedAt: receivedAt,
+    timestampQuality: 'RESPONSE_RECEIVED_ONLY' };
 }
 
 export async function testDhanHandshake() {

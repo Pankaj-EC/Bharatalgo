@@ -18,9 +18,9 @@ import {
   STRIKE_STEPS,
 } from './calculations';
 
-export type ValidTimeframe = '1m' | '5m' | '15m' | '30m' | '1h' | '4h' | '1d' | '1w';
+export type ValidTimeframe = '1m' | '5m' | '15m' | '30m' | '1h' | '4h' | '1d' | '1w' | `${number}m`;
 
-export const TIMEFRAME_MINUTES: Record<ValidTimeframe, number> = {
+export const TIMEFRAME_MINUTES: Record<string, number> = {
   '1m': 1,
   '5m': 5,
   '15m': 15,
@@ -49,7 +49,82 @@ export const TIMEFRAME_ALIASES: Record<string, ValidTimeframe> = {
 
 export function normalizeTimeframe(input: string): ValidTimeframe {
   const clean = (input || '1d').toLowerCase().trim();
+  const customMinutes = /^(\d{1,3})m$/.exec(clean);
+  if (customMinutes && Number(customMinutes[1]) >= 1 && Number(customMinutes[1]) <= 1440) return clean as ValidTimeframe;
   return TIMEFRAME_ALIASES[clean] || '1d';
+}
+
+/** Resample canonical one-minute SQL rows without persisting derived bars. */
+export function aggregateMinuteCandles(candles: Candle[], targetInterval: ValidTimeframe): Candle[] {
+  const sorted = [...new Map(candles.map(candle => [candle.timestamp, candle])).values()].sort((a,b)=>a.timestamp-b.timestamp);
+  if (!sorted.length || targetInterval === '1m') return sorted;
+  const fixedMinutes = TIMEFRAME_MINUTES[targetInterval];
+  const custom = /^(\d+)m$/.exec(targetInterval);
+  const intervalMinutes = custom ? Number(custom[1]) : fixedMinutes;
+  const istOffset = 330 * 60_000;
+  const sessionOpenMinute = 9 * 60 + 15;
+  const sessionCloseMinute = 15 * 60 + 30;
+  const groups = new Map<string,{ start:number; expected:number; date:string; first:Candle; last:Candle; count:number;
+    high:number; low:number; volume:number; contiguous:boolean; sameContract:boolean; identity:string }>();
+
+  for (const candle of sorted) {
+    const local = new Date(candle.timestamp + istOffset);
+    const year=local.getUTCFullYear(), month=local.getUTCMonth(), day=local.getUTCDate();
+    const date=`${year}-${String(month+1).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
+    let key:string, start:number, expected=0;
+    if (targetInterval === '1d') {
+      key=date;
+      start=Date.UTC(year,month,day,3,45)-istOffset;
+    } else if (targetInterval === '1w') {
+      const weekday=local.getUTCDay()||7;
+      const monday=new Date(Date.UTC(year,month,day-(weekday-1)));
+      const mondayKey=`${monday.getUTCFullYear()}-${String(monday.getUTCMonth()+1).padStart(2,'0')}-${String(monday.getUTCDate()).padStart(2,'0')}`;
+      key=mondayKey;
+      start=Date.UTC(monday.getUTCFullYear(),monday.getUTCMonth(),monday.getUTCDate(),3,45)-istOffset;
+    } else if (intervalMinutes >= 60) {
+      const minuteOfDay=local.getUTCHours()*60+local.getUTCMinutes();
+      if(minuteOfDay<sessionOpenMinute||minuteOfDay>=sessionCloseMinute)continue;
+      const offset=minuteOfDay-sessionOpenMinute;
+      const bucket=Math.floor(offset/intervalMinutes);
+      const startMinute=sessionOpenMinute+bucket*intervalMinutes;
+      const startHour=Math.floor(startMinute/60), startRemainder=startMinute%60;
+      key=`${date}|${bucket}`;
+      start=Date.UTC(year,month,day,startHour,startRemainder)-istOffset;
+      expected=Math.min(intervalMinutes,sessionCloseMinute-startMinute);
+    } else {
+      const minuteOfDay=local.getUTCHours()*60+local.getUTCMinutes();
+      if(minuteOfDay<sessionOpenMinute||minuteOfDay>=sessionCloseMinute)continue;
+      const offset=minuteOfDay-sessionOpenMinute;
+      const bucket=Math.floor(offset/intervalMinutes);
+      const startMinute=sessionOpenMinute+bucket*intervalMinutes;
+      const startHour=Math.floor(startMinute/60), startRemainder=startMinute%60;
+      key=`${date}|${bucket}`;
+      start=Date.UTC(year,month,day,startHour,startRemainder)-istOffset;
+      expected=Math.min(intervalMinutes,sessionCloseMinute-startMinute);
+    }
+    const group=groups.get(key);
+    if(!group){
+      groups.set(key,{start,expected,date,first:candle,last:candle,count:1,high:candle.high,low:candle.low,volume:candle.volume,
+        contiguous:true,sameContract:true,identity:`${candle.contractSymbol||''}|${candle.expiryDate||''}|${candle.strike??''}`});
+      continue;
+    }
+    if(candle.timestamp!==group.last.timestamp+60_000)group.contiguous=false;
+    if(`${candle.contractSymbol||''}|${candle.expiryDate||''}|${candle.strike??''}`!==group.identity)group.sameContract=false;
+    group.last=candle;group.count++;group.high=Math.max(group.high,candle.high);group.low=Math.min(group.low,candle.low);group.volume+=candle.volume;
+  }
+
+  const output:Candle[]=[];
+  for(const group of groups.values()){
+    if(intervalMinutes<1440&&group.expected>0){
+      if(group.count!==group.expected||!group.contiguous)continue;
+    }
+    // ATM rolling contracts can change strike inside a target bar. Never mix
+    // candles from different contracts into one OHLC bar.
+    if(!group.sameContract)continue;
+    output.push({...group.first,time:targetInterval==='1d'||targetInterval==='1w'?`${new Date(group.start+istOffset).toISOString().slice(0,10)} 09:15`:formatRealCandleTime(new Date(group.start),targetInterval),
+      timestamp:group.start,open:group.first.open,high:group.high,low:group.low,close:group.last.close,volume:group.volume});
+  }
+  return output.sort((a,b)=>a.timestamp-b.timestamp);
 }
 
 /**

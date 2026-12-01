@@ -7,7 +7,7 @@ import { Rupee } from './Currency';
 export type ChartTimeframe = '5m' | '15m' | '30m' | '1h' | '4h' | '1d' | '1w';
 
 export const InteractiveChartView: React.FC = () => {
-  const { selectedInstrument, instruments, setSelectedInstrument, fetchHistoricalData, isLiveFeedActive, liveFeedError } = useTrading();
+  const { selectedInstrument, instruments, setSelectedInstrument, fetchHistoricalData, isLiveFeedActive, marketSessionOpen, liveFeedError } = useTrading();
   const [timeframe, setTimeframe] = useState<ChartTimeframe>('5m');
   const [showEma, setShowEma] = useState(true);
   const [showVwap, setShowVwap] = useState(true);
@@ -149,7 +149,7 @@ export const InteractiveChartView: React.FC = () => {
 
           <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
             <Radio className="w-2.5 h-2.5" />
-            {isLoadingCandles ? 'Loading market candles…' : isLiveFeedActive ? 'Live market quote' : 'Live market feed unavailable'}
+            {isLoadingCandles ? 'Loading market candles…' : isLiveFeedActive ? 'Live market quote' : marketSessionOpen === false ? 'Market closed · last Dhan quote' : 'Live market feed unavailable'}
           </span>
           {liveFeedError && <span className="text-[10px] text-rose-300">{liveFeedError}</span>}
         </div>

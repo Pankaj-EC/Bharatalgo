@@ -14,6 +14,12 @@ export interface BrokerageInput {
   sellPrice: number;
   quantity: number;
   productType?: 'MIS' | 'CNC' | 'NRML';
+  /** Local exchange trade dates, used to select the statutory F&O fee schedule. */
+  buyDate?: string;
+  sellDate?: string;
+  transactionDate?: string;
+  /** Brokerage charged per executed order side; an entry plus exit is two sides. */
+  brokeragePerOrder?: number;
 }
 
 export interface BrokerageBreakdown {
@@ -26,6 +32,52 @@ export interface BrokerageBreakdown {
   totalCharges: number;
   grossPnl: number;
   netPnl: number;
+  scheduleId?: string;
+  usesEstimatedLegacyExchangeRates?: boolean;
+}
+
+interface FnoChargeRates {
+  id: string;
+  optionSttRate: number;
+  futureSttRate: number;
+  optionExchangeRate: number;
+  futureExchangeRate: number;
+  optionStampDutyRate: number;
+  futureStampDutyRate: number;
+  sebiTurnoverRate: number;
+  gstRate: number;
+  usesEstimatedLegacyExchangeRates: boolean;
+}
+
+const FNO_UNIFORM_EXCHANGE_CHARGES_FROM = '2024-10-01';
+const FNO_STT_REVISION_FROM = '2026-04-01';
+
+function normalizeTradeDate(date?: string): string {
+  const match = date?.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (match && !Number.isNaN(Date.parse(`${match[1]}T00:00:00Z`))) return match[1];
+  const istMatch = date?.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (istMatch) return `${istMatch[3]}-${istMatch[2]}-${istMatch[1]}`;
+  return new Date().toISOString().slice(0, 10);
+}
+
+function fnoChargeRatesForDate(date: string): FnoChargeRates {
+  const uniformNseRatesApply = date >= FNO_UNIFORM_EXCHANGE_CHARGES_FROM;
+  const revisedSttApplies = date >= FNO_STT_REVISION_FROM;
+  return {
+    id: `${uniformNseRatesApply ? 'NSE_UNIFORM_2024_10' : 'LEGACY_EXCHANGE_ESTIMATE'}${revisedSttApplies ? '_STT_2026_04' : '_STT_PRE_2026_04'}`,
+    optionSttRate: revisedSttApplies ? 0.0015 : 0.001,
+    futureSttRate: revisedSttApplies ? 0.0005 : 0.0002,
+    // NSE 2024/09 circular: ₹35.03 per lakh of option premium and ₹1.73
+    // per lakh of futures turnover from 2024-10-01. Earlier member charges
+    // were volume-tiered, so the retained application default is an estimate.
+    optionExchangeRate: uniformNseRatesApply ? 0.0003503 : 0.0005,
+    futureExchangeRate: uniformNseRatesApply ? 0.0000173 : 0.00002,
+    optionStampDutyRate: 0.00003,
+    futureStampDutyRate: 0.00002,
+    sebiTurnoverRate: 0.000001,
+    gstRate: 0.18,
+    usesEstimatedLegacyExchangeRates: !uniformNseRatesApply,
+  };
 }
 
 /** The platform has one supported market-data provider. Execution brokers are separate. */
@@ -307,6 +359,8 @@ export function calculateIndianCharges(input: BrokerageInput): BrokerageBreakdow
   let stt = 0;
   let stampDuty = 0;
   let exchangeTurnover = 0;
+  let scheduleId: string | undefined;
+  let usesEstimatedLegacyExchangeRates = false;
 
   if (segment === 'EQUITY') {
     if (productType === 'CNC') {
@@ -321,35 +375,69 @@ export function calculateIndianCharges(input: BrokerageInput): BrokerageBreakdow
       exchangeTurnover = totalTurnover * 0.0000345;
     }
   } else {
+    const buyDate = normalizeTradeDate(input.buyDate || input.transactionDate);
+    const sellDate = normalizeTradeDate(input.sellDate || input.transactionDate);
+    const buyRates = fnoChargeRatesForDate(buyDate);
+    const sellRates = fnoChargeRatesForDate(sellDate);
+    const perOrderBrokerage = Math.max(0, Number.isFinite(input.brokeragePerOrder) ? input.brokeragePerOrder! : 20);
+    brokerage = perOrderBrokerage * 2;
+
     if (isOptions) {
-      brokerage = 40;
-      stt = sellTurnover * 0.00125;
-      stampDuty = buyTurnover * 0.00003;
-      exchangeTurnover = totalTurnover * 0.0005;
+      stt = sellTurnover * sellRates.optionSttRate;
+      stampDuty = buyTurnover * buyRates.optionStampDutyRate;
+      exchangeTurnover = buyTurnover * buyRates.optionExchangeRate + sellTurnover * sellRates.optionExchangeRate;
     } else {
-      brokerage = 40;
-      stt = sellTurnover * 0.0002;
-      stampDuty = buyTurnover * 0.00002;
-      exchangeTurnover = totalTurnover * 0.00002;
+      stt = sellTurnover * sellRates.futureSttRate;
+      stampDuty = buyTurnover * buyRates.futureStampDutyRate;
+      exchangeTurnover = buyTurnover * buyRates.futureExchangeRate + sellTurnover * sellRates.futureExchangeRate;
     }
+
+    const sebi = buyTurnover * buyRates.sebiTurnoverRate + sellTurnover * sellRates.sebiTurnoverRate;
+    const gst = (brokerage + exchangeTurnover + sebi) * sellRates.gstRate;
+    const rounded = {
+      brokerage: Number(brokerage.toFixed(2)),
+      stt: Number(stt.toFixed(2)),
+      exchangeTurnoverCharges: Number(exchangeTurnover.toFixed(2)),
+      gst: Number(gst.toFixed(2)),
+      sebiCharges: Number(sebi.toFixed(2)),
+      stampDuty: Number(stampDuty.toFixed(2)),
+    };
+    const totalCharges = Number(Object.values(rounded).reduce((total, value) => total + value, 0).toFixed(2));
+    const netPnl = Number((grossPnl - totalCharges).toFixed(2));
+    scheduleId = [...new Set([buyRates.id, sellRates.id])].join('+');
+    usesEstimatedLegacyExchangeRates = buyRates.usesEstimatedLegacyExchangeRates || sellRates.usesEstimatedLegacyExchangeRates;
+
+    return {
+      ...rounded,
+      totalCharges,
+      grossPnl: Number(grossPnl.toFixed(2)),
+      netPnl,
+      scheduleId,
+      usesEstimatedLegacyExchangeRates,
+    };
   }
 
   const sebiCharges = totalTurnover * 0.000001;
   const gst = (brokerage + exchangeTurnover + sebiCharges) * 0.18;
 
-  const totalCharges = Number((brokerage + stt + stampDuty + exchangeTurnover + sebiCharges + gst).toFixed(2));
-  const netPnl = Number((grossPnl - totalCharges).toFixed(2));
-
-  return {
+  const rounded = {
     brokerage: Number(brokerage.toFixed(2)),
     stt: Number(stt.toFixed(2)),
     exchangeTurnoverCharges: Number(exchangeTurnover.toFixed(2)),
     gst: Number(gst.toFixed(2)),
     sebiCharges: Number(sebiCharges.toFixed(2)),
     stampDuty: Number(stampDuty.toFixed(2)),
+  };
+  const totalCharges = Number(Object.values(rounded).reduce((total, value) => total + value, 0).toFixed(2));
+  const netPnl = Number((grossPnl - totalCharges).toFixed(2));
+
+  return {
+    ...rounded,
     totalCharges,
     grossPnl: Number(grossPnl.toFixed(2)),
     netPnl,
+    scheduleId,
+    usesEstimatedLegacyExchangeRates,
   };
 }
 
@@ -417,7 +505,7 @@ export function estimateOptionPremium(
  */
 export function calculateBacktestMetrics(
   initialCapital: number,
-  trades: { netPnl: number; timestamp?: string }[],
+  trades: { netPnl: number; grossPnl?: number; brokerageAndTaxes?: number; timestamp?: string; entryTime?: string; exitTime?: string }[],
   customEquityCurve?: { timestamp: string; equity: number; drawdown: number }[]
 ): {
   totalTrades: number;
@@ -431,8 +519,30 @@ export function calculateBacktestMetrics(
   maxDrawdown: number;
   maxDrawdownPercent: number;
   averageTradePnl: number;
+  grossPnl: number;
+  totalCharges: number;
+  averageWinningTrade: number;
+  averageLosingTrade: number;
+  largestWin: number;
+  largestLoss: number;
+  expectancy: number;
+  rewardRiskRatio: number;
+  maxConsecutiveWins: number;
+  maxConsecutiveLosses: number;
+  averageTradeDurationMinutes: number;
+  dailyPerformance: Array<{ period: string; netPnl: number; equity: number }>;
+  monthlyPerformance: Array<{ period: string; netPnl: number }>;
+  yearlyPerformance: Array<{ period: string; netPnl: number }>;
   equityCurve: { timestamp: string; equity: number; drawdown: number }[];
 } {
+  const emptyPerformance = {
+    grossPnl: 0, totalCharges: 0, averageWinningTrade: 0, averageLosingTrade: 0,
+    largestWin: 0, largestLoss: 0, expectancy: 0, rewardRiskRatio: 0,
+    maxConsecutiveWins: 0, maxConsecutiveLosses: 0, averageTradeDurationMinutes: 0,
+    dailyPerformance: [] as Array<{ period: string; netPnl: number; equity: number }>,
+    monthlyPerformance: [] as Array<{ period: string; netPnl: number }>,
+    yearlyPerformance: [] as Array<{ period: string; netPnl: number }>,
+  };
   if (trades.length === 0) {
     return {
       totalTrades: 0,
@@ -446,44 +556,81 @@ export function calculateBacktestMetrics(
       maxDrawdown: 0,
       maxDrawdownPercent: 0,
       averageTradePnl: 0,
+      ...emptyPerformance,
       equityCurve: customEquityCurve || [{ timestamp: new Date().toISOString(), equity: initialCapital, drawdown: 0 }],
     };
   }
 
   let totalWinPnl = 0;
   let totalLossPnl = 0;
+  let grossProfit = 0;
+  let totalCharges = 0;
   let winningTrades = 0;
   let losingTrades = 0;
+  let largestWin = 0;
+  let largestLoss = 0;
+  let currentWinStreak = 0;
+  let currentLossStreak = 0;
+  let maxConsecutiveWins = 0;
+  let maxConsecutiveLosses = 0;
 
   let currentEquity = initialCapital;
   let peakEquity = initialCapital;
   let maxDrawdown = 0;
   let maxDrawdownPercent = 0;
 
-  const returns: number[] = [];
-  const defaultEquityCurve: { timestamp: string; equity: number; drawdown: number }[] = [
-    {
-      timestamp: trades[0]?.timestamp || new Date(Date.now() - trades.length * 86400000).toISOString(),
-      equity: initialCapital,
-      drawdown: 0,
-    },
-  ];
+  const dailyPnls = new Map<string, { netPnl: number; timestamp: string; sequence: number }>();
+  const durations: number[] = [];
+  const parseTradeDate = (value?: string) => {
+    if (!value) return null;
+    const isoDate = value.match(/^(\d{4}-\d{2}-\d{2})/);
+    return isoDate?.[1] || null;
+  };
+  const parseTradeTimestamp = (value?: string) => {
+    if (!value) return null;
+    const ist = value.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::(\d{2}))?(?:\s*IST)?$/);
+    const parsed = ist
+      ? Date.parse(ist[1] + 'T' + ist[2] + ':' + (ist[3] || '00') + '+05:30')
+      : Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
 
   trades.forEach((trade, idx) => {
     const pnl = trade.netPnl;
-    const priorEquity = currentEquity;
     currentEquity += pnl;
-
-    const returnPct = priorEquity > 0 ? pnl / priorEquity : 0;
-    returns.push(returnPct);
+    grossProfit += Number(trade.grossPnl ?? pnl);
+    totalCharges += Number(trade.brokerageAndTaxes ?? Math.max(0, Number(trade.grossPnl ?? pnl) - pnl));
 
     if (pnl > 0) {
       winningTrades++;
       totalWinPnl += pnl;
+      largestWin = Math.max(largestWin, pnl);
+      currentWinStreak++;
+      currentLossStreak = 0;
+      maxConsecutiveWins = Math.max(maxConsecutiveWins, currentWinStreak);
     } else if (pnl < 0) {
       losingTrades++;
       totalLossPnl += Math.abs(pnl);
+      largestLoss = Math.min(largestLoss, pnl);
+      currentLossStreak++;
+      currentWinStreak = 0;
+      maxConsecutiveLosses = Math.max(maxConsecutiveLosses, currentLossStreak);
+    } else {
+      currentWinStreak = 0;
+      currentLossStreak = 0;
     }
+
+    const start = parseTradeTimestamp(trade.entryTime);
+    const end = parseTradeTimestamp(trade.exitTime);
+    if (start !== null && end !== null && end >= start) durations.push((end - start) / 60_000);
+    const date = parseTradeDate(trade.exitTime || trade.timestamp);
+    const dayKey = date || ('undated-' + String(idx).padStart(8, '0'));
+    const currentDay = dailyPnls.get(dayKey);
+    dailyPnls.set(dayKey, {
+      netPnl: (currentDay?.netPnl || 0) + pnl,
+      timestamp: currentDay?.timestamp || trade.exitTime || trade.timestamp || new Date(Date.now() + idx).toISOString(),
+      sequence: currentDay?.sequence ?? idx,
+    });
 
     if (currentEquity > peakEquity) {
       peakEquity = currentEquity;
@@ -497,11 +644,6 @@ export function calculateBacktestMetrics(
       maxDrawdownPercent = currentDrawdownPct;
     }
 
-    defaultEquityCurve.push({
-      timestamp: trade.timestamp || new Date(Date.now() - (trades.length - idx) * 3600000).toISOString(),
-      equity: Number(currentEquity.toFixed(2)),
-      drawdown: Number(currentDrawdown.toFixed(2)),
-    });
   });
 
   const totalTrades = trades.length;
@@ -509,6 +651,8 @@ export function calculateBacktestMetrics(
   const netProfit = Number((currentEquity - initialCapital).toFixed(2));
   const netProfitPercent = Number(((netProfit / initialCapital) * 100).toFixed(2));
   const averageTradePnl = totalTrades > 0 ? Number((netProfit / totalTrades).toFixed(2)) : 0;
+  const averageWinningTrade = winningTrades ? Number((totalWinPnl / winningTrades).toFixed(2)) : 0;
+  const averageLosingTrade = losingTrades ? Number((-totalLossPnl / losingTrades).toFixed(2)) : 0;
   const profitFactor =
     totalLossPnl > 0
       ? Number((totalWinPnl / totalLossPnl).toFixed(2))
@@ -516,14 +660,47 @@ export function calculateBacktestMetrics(
       ? 99.9
       : 0;
 
+  const orderedDays = [...dailyPnls.entries()].sort(([a], [b]) => a.localeCompare(b));
+  let dailyEquity = initialCapital;
+  const dailyPerformance = orderedDays.map(([period, day]) => {
+    dailyEquity += day.netPnl;
+    return { period, netPnl: Number(day.netPnl.toFixed(2)), equity: Number(dailyEquity.toFixed(2)) };
+  });
+  const calendarAggregate = (length: 4 | 7) => {
+    const totals = new Map<string, number>();
+    for (const day of dailyPerformance) {
+      if (day.period.startsWith('undated-')) continue;
+      const key = day.period.slice(0, length);
+      totals.set(key, (totals.get(key) || 0) + day.netPnl);
+    }
+    return [...totals.entries()].sort(([a], [b]) => a.localeCompare(b))
+      .map(([period, pnl]) => ({ period, netPnl: Number(pnl.toFixed(2)) }));
+  };
+  const datedPerformance = dailyPerformance.filter((day) => !day.period.startsWith('undated-'));
+  const returns = datedPerformance.map((day, index) => {
+    const previousEquity = index === 0 ? initialCapital : datedPerformance[index - 1].equity;
+    return previousEquity > 0 ? day.netPnl / previousEquity : 0;
+  });
   const meanReturn = returns.reduce((a, b) => a + b, 0) / returns.length;
   const variance =
     returns.reduce((sum, r) => sum + Math.pow(r - meanReturn, 2), 0) /
     (returns.length > 1 ? returns.length - 1 : 1);
   const stdDev = Math.sqrt(variance);
-  const riskFreePerTrade = 0.065 / 252;
+  const riskFreePerDay = Math.pow(1 + 0.065, 1 / 252) - 1;
   const sharpeRatio =
-    stdDev > 0 ? Number((((meanReturn - riskFreePerTrade) / stdDev) * Math.sqrt(252)).toFixed(2)) : 0;
+    stdDev > 0 ? Number((((meanReturn - riskFreePerDay) / stdDev) * Math.sqrt(252)).toFixed(2)) : 0;
+  const defaultEquityCurve: { timestamp: string; equity: number; drawdown: number }[] = [
+    { timestamp: orderedDays[0]?.[1].timestamp || new Date().toISOString(), equity: initialCapital, drawdown: 0 },
+  ];
+  let runningPeak = initialCapital;
+  dailyPerformance.forEach((day) => {
+    runningPeak = Math.max(runningPeak, day.equity);
+    defaultEquityCurve.push({
+      timestamp: day.period,
+      equity: day.equity,
+      drawdown: Number((runningPeak - day.equity).toFixed(2)),
+    });
+  });
 
   return {
     totalTrades,
@@ -537,6 +714,22 @@ export function calculateBacktestMetrics(
     maxDrawdown: Number(maxDrawdown.toFixed(2)),
     maxDrawdownPercent: Number(maxDrawdownPercent.toFixed(2)),
     averageTradePnl,
+    grossPnl: Number(grossProfit.toFixed(2)),
+    totalCharges: Number(totalCharges.toFixed(2)),
+    averageWinningTrade,
+    averageLosingTrade,
+    largestWin: Number(largestWin.toFixed(2)),
+    largestLoss: Number(largestLoss.toFixed(2)),
+    expectancy: averageTradePnl,
+    rewardRiskRatio: averageLosingTrade < 0 && averageWinningTrade > 0
+      ? Number((averageWinningTrade / Math.abs(averageLosingTrade)).toFixed(2)) : 0,
+    maxConsecutiveWins,
+    maxConsecutiveLosses,
+    averageTradeDurationMinutes: durations.length
+      ? Number((durations.reduce((sum, duration) => sum + duration, 0) / durations.length).toFixed(2)) : 0,
+    dailyPerformance,
+    monthlyPerformance: calendarAggregate(7),
+    yearlyPerformance: calendarAggregate(4),
     equityCurve: customEquityCurve && customEquityCurve.length > 0 ? customEquityCurve : defaultEquityCurve,
   };
 }

@@ -2,6 +2,7 @@ import { randomBytes, scrypt, timingSafeEqual, createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { getDataFilePath } from './dataDirectory';
 
 function scryptAsync(password: string, salt: Buffer, keyLength: number, options: { N: number; r: number; p: number; maxmem: number }): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -14,6 +15,7 @@ const SCRYPT_KEY_LENGTH = 64;
 const SCRYPT_COST = 1 << 15;
 const SCRYPT_BLOCK_SIZE = 8;
 const SCRYPT_PARALLEL = 1;
+const initializedAuthDatabasePaths = new Set<string>();
 
 export interface AuthUser {
   id: string;
@@ -24,13 +26,15 @@ export interface AuthUser {
 }
 
 function openAuthDatabase(): DatabaseSync {
-  const directory = path.resolve(process.cwd(), 'data');
-  fs.mkdirSync(directory, { recursive: true });
-  const db = new DatabaseSync(path.join(directory, 'auth.sqlite'));
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
-    CREATE TABLE IF NOT EXISTS auth_users (
+  const filePath = getDataFilePath('auth.sqlite');
+  const db = new DatabaseSync(filePath);
+  db.exec('PRAGMA busy_timeout = 10000;');
+  db.exec('PRAGMA foreign_keys = ON;');
+  if (initializedAuthDatabasePaths.has(filePath)) return db;
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS auth_users (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       email TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -56,8 +60,13 @@ function openAuthDatabase(): DatabaseSync {
       reviewed_at TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_broker_link_requests_status ON broker_link_requests(status, created_at);
-  `);
-  return db;
+    `);
+    initializedAuthDatabasePaths.add(filePath);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 function normalizeEmail(value: string): string {

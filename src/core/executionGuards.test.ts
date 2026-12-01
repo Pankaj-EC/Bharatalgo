@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   orderLegsBuyFirst,
   buildSequencedOrderPlan,
+  estimateStrategyRequiredMargin,
   validateTradeMargin,
   validateLiveDeployEligibility,
   evaluateSlJumpProtection,
@@ -111,6 +112,26 @@ test('Rule 8: Always executes BUY legs strictly before SELL legs', () => {
     plan.map((p) => p.action),
     ['BUY', 'BUY', 'SELL', 'SELL']
   );
+});
+
+test('exact strike legs are shown accurately and used by the margin estimate', () => {
+  const strategy = makeIronFlyStrategy();
+  strategy.multiLegs = [{
+    id: 'exact-short-ce', action: 'SELL', optionType: 'CE', expiryType: 'CURRENT_WEEKLY',
+    strikeSelection: 'POINTS_OFFSET', strikePrice: 25200, targetPremium: 100, lots: 1, lotSize: 65, quantity: 65,
+  }];
+  const plan = buildSequencedOrderPlan(strategy, 25000);
+  assert.match(plan[0].label, /strike 25200/);
+  const exactMargin = estimateStrategyRequiredMargin(strategy, 25000);
+  const atmMargin = estimateStrategyRequiredMargin({
+    ...strategy,
+    multiLegs: [{ ...strategy.multiLegs![0], strikeSelection: 'ATM', strikePrice: undefined }],
+  }, 25000);
+  assert.notEqual(exactMargin, atmMargin);
+  assert.throws(() => estimateStrategyRequiredMargin({
+    ...strategy,
+    multiLegs: [{ ...strategy.multiLegs![0], strikePrice: undefined }],
+  }, 25000), /valid strike for margin estimation/);
 });
 
 test('Rule 7: Insufficient margin blocks both virtual paper and real broker trades', () => {
@@ -260,6 +281,7 @@ test('Rule 7 & 8 in Backtest Engine: Blocks underfunded entries cleanly', () => 
   const res = generateSimulationTimeline(makeIronFlyStrategy(), candles, {
     initialCapital: 500, // Deliberately way below required NIFTY margin
     enforceMarginCheck: true,
+    allowSyntheticFnoFixtures: true,
   });
 
   assert.equal(res.metrics.totalTrades, 0);

@@ -15,9 +15,68 @@ import {
   extractFyersAuthCode,
   computeNextFyersExpiryIst,
   isFyersTokenExpired,
+  fetchFyersExpiredOptionOffsetSeries,
+  fyersStrikeSelectionForOffset,
+  fetchFyersHistoricalCandles,
 } from './fyersService';
 
 describe('Fyers API v3 Service Tests', () => {
+  test('expired option ATM offsets map to exact FYERS contracts for CE and PE', () => {
+    assert.equal(fyersStrikeSelectionForOffset('CE',0),'ATM');
+    assert.equal(fyersStrikeSelectionForOffset('CE',-10),'ITM_10');
+    assert.equal(fyersStrikeSelectionForOffset('CE',10),'OTM_10');
+    assert.equal(fyersStrikeSelectionForOffset('PE',10),'ITM_10');
+    assert.equal(fyersStrikeSelectionForOffset('PE',-10),'OTM_10');
+    assert.throws(()=>fyersStrikeSelectionForOffset('CE',21),/ATM offsets from -20 through \+20/);
+  });
+
+  test('expired option series reject offsets outside the supported range before any provider call', async () => {
+    await assert.rejects(fetchFyersExpiredOptionOffsetSeries({underlying:'NIFTY',optionType:'PE',offset:-21,cycle:'WEEKLY',
+      spotCandles:[],from:'2025-11-18',to:'2025-11-18',interval:'1m'}),/ATM offsets from -20 through \+20/);
+  });
+
+  test('cancelling an active FYERS candle-history request aborts its HTTP fetch', async () => {
+    const oldFetch = globalThis.fetch;
+    const oldAppId = process.env.FYERS_APP_ID;
+    const oldSecret = process.env.FYERS_SECRET_KEY;
+    const oldToken = process.env.FYERS_ACCESS_TOKEN;
+    const controller = new AbortController();
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    let fetchWasAborted = false;
+    process.env.FYERS_APP_ID = 'TESTAPP-100';
+    process.env.FYERS_SECRET_KEY = 'test-secret';
+    process.env.FYERS_ACCESS_TOKEN = 'test-access-token';
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      markStarted();
+      return await new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (signal?.aborted) {
+          fetchWasAborted = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        signal?.addEventListener('abort', () => {
+          fetchWasAborted = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      });
+    }) as typeof fetch;
+    try {
+      const request = fetchFyersHistoricalCandles('NIFTY', '1d', '1d',
+        { from: '2026-01-05', to: '2026-01-05' }, controller.signal);
+      await started;
+      controller.abort();
+      await assert.rejects(request, /cancelled/i);
+      assert.equal(fetchWasAborted, true);
+    } finally {
+      globalThis.fetch = oldFetch;
+      if (oldAppId === undefined) delete process.env.FYERS_APP_ID; else process.env.FYERS_APP_ID = oldAppId;
+      if (oldSecret === undefined) delete process.env.FYERS_SECRET_KEY; else process.env.FYERS_SECRET_KEY = oldSecret;
+      if (oldToken === undefined) delete process.env.FYERS_ACCESS_TOKEN; else process.env.FYERS_ACCESS_TOKEN = oldToken;
+    }
+  });
+
   test('FYERS_SYMBOL_MAP & resolveFyersSymbol map Indian indices and NSE equities', () => {
     assert.strictEqual(FYERS_SYMBOL_MAP.NIFTY, 'NSE:NIFTY50-INDEX');
     assert.strictEqual(FYERS_SYMBOL_MAP.BANKNIFTY, 'NSE:NIFTYBANK-INDEX');

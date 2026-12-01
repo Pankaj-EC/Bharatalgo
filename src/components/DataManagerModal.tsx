@@ -5,12 +5,10 @@ import {
   Radio,
   RefreshCw,
   Download,
-  Upload,
   CheckCircle,
   Server,
   Zap,
   Code2,
-  FileSpreadsheet,
   Check,
   Copy,
   X,
@@ -59,6 +57,8 @@ export const DataManagerModal: React.FC = () => {
     refreshBrokerStatuses,
     dataSourceMode,
     liveFeedError,
+    isLiveFeedActive,
+    marketSessionOpen,
     setDataSourceMode,
     liveFeedLatency,
     refreshLiveQuotes,
@@ -77,7 +77,6 @@ export const DataManagerModal: React.FC = () => {
   const [copiedSnippet, setCopiedSnippet] = useState(false);
   const [copiedEnv, setCopiedEnv] = useState(false);
   const [copiedFyersEnv, setCopiedFyersEnv] = useState(false);
-  const [csvUploadStatus, setCsvUploadStatus] = useState<string | null>(null);
   const [storedFiles, setStoredFiles] = useState<StoredFileMeta[]>([]);
   const [isLoadingStoredFiles, setIsLoadingStoredFiles] = useState(false);
   const [previewFile, setPreviewFile] = useState<StoredFileMeta | null>(null);
@@ -106,6 +105,9 @@ export const DataManagerModal: React.FC = () => {
   const [isTestingDhan, setIsTestingDhan] = useState(false);
   const [isRenewingDhan, setIsRenewingDhan] = useState(false);
   const [dhanResult, setDhanResult] = useState<any | null>(null);
+
+  useEffect(() => setFyersStatus(ctxFyersStatus), [ctxFyersStatus]);
+  useEffect(() => setKotakNeoStatus(ctxKotakStatus), [ctxKotakStatus]);
 
   const refreshStoredFiles = async () => {
     setIsLoadingStoredFiles(true);
@@ -324,16 +326,25 @@ export const DataManagerModal: React.FC = () => {
   const handleTestBroker = async () => {
     setIsTestingBroker(true);
     setBrokerTestResult(null);
-    try {
-      const res = await fetch('/api/broker/test-connection', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ broker: selectedBroker, apiKey: 'env-configured' }),
+    if (selectedBroker !== 'dhan') {
+      setBrokerTestResult({
+        success: false,
+        message: `${selectedBroker} gateway verification is not integrated. No connection was attempted.`,
+        latencyMs: 0,
       });
+      setIsTestingBroker(false);
+      return;
+    }
+    try {
+      const res = await fetch('/api/dhan/test', { method: 'POST', credentials: 'same-origin' });
       const data = await res.json();
-      setBrokerTestResult(data);
+      setBrokerTestResult({
+        success: Boolean(res.ok && data.success),
+        message: data.message || data.error || 'Dhan handshake did not complete.',
+        latencyMs: Number(data.latencyMs) || 0,
+      });
     } catch (e: any) {
-      setBrokerTestResult({ status: 'ERROR', message: e.message || 'Connection failed' });
+      setBrokerTestResult({ success: false, message: e.message || 'Dhan connection check failed.', latencyMs: 0 });
     } finally {
       setIsTestingBroker(false);
     }
@@ -344,12 +355,6 @@ export const DataManagerModal: React.FC = () => {
     window.location.href = `/api/market/download-csv?symbol=${selectedSymbol}&interval=${selectedInterval}&range=${range}&broker=${encodeURIComponent(
       dataBroker
     )}`;
-  };
-
-  const handleCsvUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setCsvUploadStatus(`Appended ${file.name} (${(file.size / 1024).toFixed(1)} KB) into incremental store`);
   };
 
   const fyersEnvTemplate = `# Fyers API v3 Historical & Live Market Data (.env)
@@ -558,9 +563,11 @@ kws.connect()`;
                     <p className="text-xs text-slate-400 mt-1 max-w-3xl">
                       Subscribe to Data APIs in Dhan Web, then enter the Client ID and Access Token below. Credentials entered here are saved on the server. Values placed in .env.example are only a template and are not loaded; use .env or this form instead.
                     </p>
-                    <div className={`text-xs mt-2 font-semibold ${dhanStatus?.configured ? 'text-emerald-400' : 'text-amber-300'}`}>
+                    <div className={`text-xs mt-2 font-semibold ${dhanStatus?.tokenExpired ? 'text-rose-300' : dhanStatus?.configured ? 'text-emerald-400' : 'text-amber-300'}`}>
                       {dhanStatus?.configured
-                        ? `Configured (${dhanStatus.clientId})${dhanStatus.tokenExpiresAt ? ` · token expires ${new Date(dhanStatus.tokenExpiresAt).toLocaleString()}` : ''}${dhanStatus.automaticRenewal ? ' · automatic renewal enabled' : ''}`
+                        ? dhanStatus.tokenExpired
+                          ? `Token expired (${dhanStatus.clientId})${dhanStatus.tokenExpiresAt ? ` · expired ${new Date(dhanStatus.tokenExpiresAt).toLocaleString()}` : ''} · enter a fresh token from Dhan Web`
+                          : `Configured (${dhanStatus.clientId})${dhanStatus.tokenExpiresAt ? ` · token expires ${new Date(dhanStatus.tokenExpiresAt).toLocaleString()}` : ''}${dhanStatus.automaticRenewal ? ' · automatic renewal enabled' : ''}`
                         : 'Awaiting Dhan Data API credentials'}
                     </div>
                   </div>
@@ -639,7 +646,7 @@ kws.connect()`;
                   <div className="text-xs text-slate-400 flex items-center gap-3 mt-0.5 font-mono tabular-nums">
                     <span>Latency: <strong className="text-emerald-400">{liveFeedLatency}ms</strong></span>
                     <span>·</span>
-                    <span>Update Interval: <strong>Every 4s</strong></span>
+                    <span>Update Interval: <strong>Persistent WebSocket; paced REST fallback</strong></span>
                   </div>
                 </div>
                 {liveFeedError && <div role="status" className="mt-2 text-xs text-rose-300">Quote refresh error: {liveFeedError}</div>}
@@ -932,7 +939,9 @@ kws.connect()`;
                       <span>Live Market Quotes (Default)</span>
                     </span>
                     {dataSourceMode === 'live' && (
-                      <span className="text-[11px] font-bold text-indigo-400">Active</span>
+                      <span className={`text-[11px] font-bold ${isLiveFeedActive ? 'text-emerald-400' : 'text-amber-300'}`}>
+                        {isLiveFeedActive ? 'Live' : marketSessionOpen === false ? 'Market closed' : 'Unavailable'}
+                      </span>
                     )}
                   </div>
                   <p className="text-xs text-slate-400 leading-relaxed">
@@ -1179,29 +1188,6 @@ kws.connect()`;
                 </div>
               </div>
 
-              {/* Custom CSV Append */}
-              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2">
-                  <FileSpreadsheet className="w-4 h-4 text-amber-400" />
-                  <span>Append Custom Historical CSV (Zerodha / TradingView / NSE Bhavcopy)</span>
-                </h4>
-                <p className="text-xs text-slate-400">
-                  Upload custom OHLCV bars to merge and append directly into your existing instrument dataset.
-                </p>
-                <div className="flex items-center gap-3">
-                  <label className="flex items-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium cursor-pointer transition-colors border border-slate-700">
-                    <Upload className="w-4 h-4" />
-                    <span>Select CSV File to Append</span>
-                    <input type="file" accept=".csv" className="hidden" onChange={handleCsvUpload} />
-                  </label>
-                  {csvUploadStatus && (
-                    <span className="text-xs font-medium text-emerald-400 flex items-center gap-1.5">
-                      <CheckCircle className="w-4 h-4" />
-                      <span>{csvUploadStatus}</span>
-                    </span>
-                  )}
-                </div>
-              </div>
             </div>
           )}
 
@@ -1225,7 +1211,10 @@ kws.connect()`;
                     <button
                       key={b.id}
                       type="button"
-                      onClick={() => setSelectedBroker(b.id as any)}
+                      onClick={() => {
+                        setSelectedBroker(b.id as any);
+                        setBrokerTestResult(null);
+                      }}
                       className={`p-3 rounded-xl text-center border transition-all ${
                         selectedBroker === b.id
                           ? 'bg-indigo-600/20 border-indigo-500 text-white font-bold'
@@ -1379,13 +1368,13 @@ kws.connect()`;
                       ) : (
                         <CheckCircle className="w-3.5 h-3.5" />
                       )}
-                      <span>Verify Gateway Handshake</span>
+                      <span>{selectedBroker === 'dhan' ? 'Test Dhan Data API' : 'Check integration status'}</span>
                     </button>
 
                     {brokerTestResult && (
-                      <div className="text-xs font-medium flex items-center gap-1.5 text-emerald-400">
-                        <CheckCircle className="w-4 h-4" />
-                        <span>{brokerTestResult.message} ({brokerTestResult.pingMs}ms)</span>
+                      <div className={`text-xs font-medium flex items-center gap-1.5 ${brokerTestResult.success ? 'text-emerald-400' : 'text-amber-300'}`} role="status">
+                        {brokerTestResult.success ? <CheckCircle className="w-4 h-4" /> : <AlertTriangle className="w-4 h-4" />}
+                        <span>{brokerTestResult.message}{brokerTestResult.latencyMs ? ` (${brokerTestResult.latencyMs}ms)` : ''}</span>
                       </div>
                     )}
                   </div>

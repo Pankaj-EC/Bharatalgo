@@ -80,7 +80,7 @@ export const StrategyBuilderView: React.FC<StrategyBuilderProps> = ({
     'Buys ATM Call Options on 5-min timeframe when 9 EMA crosses above 21 EMA with RSI > 55.'
   );
   const [symbol, setSymbol] = useState('NIFTY');
-  const [timeframe, setTimeframe] = useState<'1m' | '5m' | '15m' | '1h' | '1D'>('5m');
+  const [timeframe, setTimeframe] = useState<string>('5m');
   const [productType, setProductType] = useState<ProductType>('MIS');
 
   // Multi-Leg Options Config (Tradetron / AlgoTest Standard)
@@ -291,6 +291,9 @@ export const StrategyBuilderView: React.FC<StrategyBuilderProps> = ({
     { id: '1', indicatorA: 'EMA_9', operator: 'CROSSES_ABOVE', indicatorB: 'EMA_21' },
     { id: '2', indicatorA: 'RSI_14', operator: 'GREATER_THAN', indicatorB: 'VALUE', thresholdValue: 55 },
   ]);
+  const [entryRuleLogic, setEntryRuleLogic] = useState<'AND' | 'OR'>('AND');
+  const [exitRules, setExitRules] = useState<RuleCondition[]>([]);
+  const [exitRuleLogic, setExitRuleLogic] = useState<'AND' | 'OR'>('OR');
 
   const presetPrompts = [
     {
@@ -367,7 +370,14 @@ export const StrategyBuilderView: React.FC<StrategyBuilderProps> = ({
         if (s.targetPercent) setTargetPercent(s.targetPercent);
         if (s.trailingStopLossPercent) setTrailingSL(s.trailingStopLossPercent);
         if (s.indicators) setIndicators(s.indicators);
-        if (s.entryRules) setEntryRules(s.entryRules);
+        setEntryRules(s.entryRules || []);
+        setEntryRuleLogic(s.entryRuleLogic || (
+          s.strategyType === 'ORB_BREAKOUT' || /\b(or|either)\b/i.test(prompt)
+            ? 'OR'
+            : (s.entryRules?.length || 0) > 1 ? 'AND' : 'OR'
+        ));
+        setExitRules(s.exitRules || []);
+        setExitRuleLogic(s.exitRuleLogic || ((s.exitRules?.length || 0) > 1 ? 'AND' : 'OR'));
 
         // Architecture mapping
         if (s.strategyType) {
@@ -456,13 +466,15 @@ export const StrategyBuilderView: React.FC<StrategyBuilderProps> = ({
       description,
       segment,
       symbol,
-      timeframe,
+      timeframe: timeframe as Strategy['timeframe'],
       productType,
       strategyType: derivedStrategyType,
       promptOriginal: prompt || promptOriginal,
       indicators: indicatorsEnabled ? indicators : [],
       entryRules: indicatorsEnabled ? entryRules : [],
-      exitRules: [],
+      entryRuleLogic,
+      exitRules,
+      exitRuleLogic,
       stopLossPercent,
       targetPercent,
       trailingStopLossPercent: trailingSL,
@@ -542,10 +554,11 @@ export const StrategyBuilderView: React.FC<StrategyBuilderProps> = ({
     } else {
       setIndicatorsEnabled(false);
     }
-    if (strat.entryRules && strat.entryRules.length > 0) {
-      setEntryRules(strat.entryRules);
-      setIndicatorsEnabled(true);
-    }
+    setEntryRuleLogic(strat.entryRuleLogic || 'OR');
+    setExitRules(strat.exitRules || []);
+    setExitRuleLogic(strat.exitRuleLogic || 'OR');
+    setEntryRules(strat.entryRules || []);
+    if (strat.entryRules && strat.entryRules.length > 0) setIndicatorsEnabled(true);
     if (strat.promptOriginal) {
       setPrompt(strat.promptOriginal);
       setPromptOriginal(strat.promptOriginal);
@@ -881,8 +894,14 @@ export const StrategyBuilderView: React.FC<StrategyBuilderProps> = ({
               className="w-full bg-[#090D16] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
             >
               <option value="1m">1 Minute (Scalping)</option>
+              <option value="2m">2 Minutes</option>
+              <option value="3m">3 Minutes</option>
               <option value="5m">5 Minutes (Intraday Trend)</option>
+              <option value="10m">10 Minutes</option>
               <option value="15m">15 Minutes (Breakouts)</option>
+              <option value="20m">20 Minutes</option>
+              <option value="30m">30 Minutes</option>
+              <option value="45m">45 Minutes</option>
               <option value="1h">1 Hour (Momentum)</option>
               <option value="1D">1 Day (Swing / Positional)</option>
             </select>
@@ -991,6 +1010,9 @@ export const StrategyBuilderView: React.FC<StrategyBuilderProps> = ({
                             onClick={() =>
                               handleUpdateLeg(idx, {
                                 optionType: leg.optionType === 'CE' ? 'PE' : 'CE',
+                                ...(leg.strikeSelection === 'DELTA_CLOSEST'
+                                  ? { targetDelta: Math.abs(leg.targetDelta ?? 0.3) * (leg.optionType === 'CE' ? -1 : 1) }
+                                  : {}),
                               })
                             }
                             className={`px-2 py-1 text-[11px] font-bold rounded ${
@@ -1022,18 +1044,24 @@ export const StrategyBuilderView: React.FC<StrategyBuilderProps> = ({
                           <div className="flex items-center gap-1.5">
                             <select
                               value={leg.strikeSelection}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const strikeSelection = e.target.value as StrikeSelectionType;
                                 handleUpdateLeg(idx, {
-                                  strikeSelection: e.target.value as StrikeSelectionType,
-                                })
-                              }
+                                  strikeSelection,
+                                  ...(strikeSelection === 'PREMIUM_CLOSEST' && !leg.targetPremium ? { targetPremium: 25 } : {}),
+                                  ...(strikeSelection === 'DELTA_CLOSEST' && leg.targetDelta === undefined
+                                    ? { targetDelta: leg.optionType === 'CE' ? 0.3 : -0.3 }
+                                    : {}),
+                                });
+                              }}
                               className="bg-[#090D16] border border-slate-700 rounded px-2 py-1 text-xs text-white"
                             >
                               <option value="PREMIUM_CLOSEST">Target Premium (Closest)</option>
+                              <option value="DELTA_CLOSEST">Target Delta (Closest)</option>
                               <option value="ATM">At The Money (ATM)</option>
-                              <option value="OTM_1">OTM 1</option>
-                              <option value="OTM_2">OTM 2</option>
-                              <option value="ITM_1">ITM 1</option>
+                              <option value="POINTS_OFFSET">Exact Strike</option>
+                              {[1, 2, 3, 4, 5].map(offset => <option key={`otm-${offset}`} value={`OTM_${offset}`}>OTM {offset}</option>)}
+                              {[1, 2, 3, 4, 5].map(offset => <option key={`itm-${offset}`} value={`ITM_${offset}`}>ITM {offset}</option>)}
                             </select>
                             {leg.strikeSelection === 'PREMIUM_CLOSEST' && (
                               <div className="flex items-center bg-[#090D16] border border-slate-700 rounded px-2 py-1">
@@ -1051,6 +1079,33 @@ export const StrategyBuilderView: React.FC<StrategyBuilderProps> = ({
                                   className="w-14 bg-transparent text-xs font-mono text-emerald-400 font-bold focus:outline-none"
                                 />
                               </div>
+                            )}
+                            {leg.strikeSelection === 'DELTA_CLOSEST' && (
+                              <div className="flex items-center bg-[#090D16] border border-slate-700 rounded px-2 py-1">
+                                <span className="text-[10px] text-slate-400 font-mono mr-1">Δ</span>
+                                <input
+                                  aria-label={`${leg.optionType} target delta for leg ${idx + 1}`}
+                                  type="number"
+                                  min={leg.optionType === 'CE' ? 0 : -1}
+                                  max={leg.optionType === 'CE' ? 1 : 0}
+                                  step="0.05"
+                                  value={leg.targetDelta ?? (leg.optionType === 'CE' ? 0.3 : -0.3)}
+                                  onChange={(e) => handleUpdateLeg(idx, { targetDelta: Number(e.target.value) })}
+                                  className="w-16 bg-transparent text-xs font-mono text-emerald-400 font-bold focus:outline-none"
+                                />
+                              </div>
+                            )}
+                            {leg.strikeSelection === 'POINTS_OFFSET' && (
+                              <input
+                                aria-label={`Exact strike for leg ${idx + 1}`}
+                                type="number"
+                                min={1}
+                                step="any"
+                                value={leg.strikePrice ?? ''}
+                                onChange={(e) => handleUpdateLeg(idx, { strikePrice: Number(e.target.value) })}
+                                className="w-24 bg-[#090D16] border border-slate-700 rounded px-2 py-1 text-xs font-mono text-emerald-400"
+                                placeholder="Strike"
+                              />
                             )}
                           </div>
                         </td>
@@ -1412,7 +1467,14 @@ export const StrategyBuilderView: React.FC<StrategyBuilderProps> = ({
                 {/* Entry Rules Display */}
                 {entryRules.length > 0 && (
                   <div className="p-3 bg-[#060911] border border-slate-800 rounded-lg space-y-1.5">
-                    <div className="text-[10px] text-slate-400 uppercase font-mono">Entry Crossover Rules</div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-[10px] text-slate-400 uppercase font-mono">Entry Crossover Rules</div>
+                      {entryRules.length > 1 && <label className="flex items-center gap-2 text-[10px] text-slate-400">Combine conditions
+                        <select aria-label="Combine entry conditions" value={entryRuleLogic} onChange={(event) => setEntryRuleLogic(event.target.value as 'AND' | 'OR')} className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200">
+                          <option value="AND">All must match (AND)</option><option value="OR">Any can match (OR)</option>
+                        </select>
+                      </label>}
+                    </div>
                     <div className="flex flex-wrap gap-2">
                       {entryRules.map((rule, idx) => (
                         <span key={rule.id || idx} className="text-xs font-mono px-2.5 py-1 rounded bg-slate-900 border border-slate-700 text-slate-200">
@@ -1422,6 +1484,17 @@ export const StrategyBuilderView: React.FC<StrategyBuilderProps> = ({
                     </div>
                   </div>
                 )}
+                {exitRules.length > 0 && <div className="p-3 bg-[#060911] border border-slate-800 rounded-lg space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[10px] text-slate-400 uppercase font-mono">Exit Conditions</div>
+                    {exitRules.length > 1 && <label className="flex items-center gap-2 text-[10px] text-slate-400">Combine conditions
+                      <select aria-label="Combine exit conditions" value={exitRuleLogic} onChange={(event) => setExitRuleLogic(event.target.value as 'AND' | 'OR')} className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200">
+                        <option value="AND">All must match (AND)</option><option value="OR">Any can match (OR)</option>
+                      </select>
+                    </label>}
+                  </div>
+                  <div className="flex flex-wrap gap-2">{exitRules.map((rule, idx) => <span key={rule.id || idx} className="text-xs font-mono px-2.5 py-1 rounded bg-slate-900 border border-slate-700 text-slate-200">{rule.indicatorA} {rule.operator} {rule.indicatorB || rule.thresholdValue}</span>)}</div>
+                </div>}
               </div>
             ) : (
               <div

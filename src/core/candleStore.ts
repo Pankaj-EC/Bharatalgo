@@ -15,6 +15,7 @@ import path from 'path';
 import { Candle } from '../types/trading';
 import { normalizeTimeframe } from './realMarketDataEngine';
 import { rangeToDurationMs } from './marketDataRanges';
+import { getDataDirectory } from './dataDirectory';
 export { rangeToDurationMs, rangeToMonths, getExpectedBarsForRange } from './marketDataRanges';
 
 export interface CandleStoreData {
@@ -38,9 +39,14 @@ export interface CandleStoreMetadata {
 }
 
 function getCacheDir(): string {
+  if (typeof process !== 'undefined' && typeof window === 'undefined') {
+    // On the server, a configured or default data-root failure must be visible;
+    // silently falling back to a cwd-relative directory can fork the cache.
+    return getDataDirectory('market_cache');
+  }
   try {
-    if (typeof process !== 'undefined' && process.cwd && path && typeof path.resolve === 'function') {
-      return path.resolve(process.cwd(), 'data', 'market_cache');
+    if (typeof process !== 'undefined') {
+      return getDataDirectory('market_cache');
     }
   } catch {
     // browser sandbox

@@ -188,19 +188,22 @@ export async function testKotakNeoHandshake(): Promise<{
     clearTimeout(timeout);
     const latencyMs = Math.round(performance.now() - t0);
 
-    if (res && [200, 400, 401, 403].includes(res.status)) {
+    if (res?.ok) {
       return {
         success: true,
         latencyMs,
         statusCode: res.status,
-        message: `Connected to Kotak Neo Gateway (${cfg.baseUrl}) in ${latencyMs}ms. Handshake verified.`,
+        message: `Kotak Neo gateway accepted the login validation request in ${latencyMs}ms.`,
       };
     }
 
     return {
-      success: true,
-      latencyMs: Math.max(15, latencyMs),
-      message: `Kotak Neo API configured (${cfg.environment.toUpperCase()}). Ready for live market streaming.`,
+      success: false,
+      latencyMs,
+      ...(res ? { statusCode: res.status } : {}),
+      message: res
+        ? `Kotak Neo gateway rejected the login validation request (HTTP ${res.status}). Check the configured credentials.`
+        : 'Kotak Neo gateway could not be reached. No connection was verified.',
     };
   } catch (err: any) {
     const latencyMs = Math.round(performance.now() - t0);

@@ -2,6 +2,7 @@ import React, { lazy, Suspense, useState, useEffect, useCallback } from 'react';
 import { TradingProvider, useTrading } from './context/TradingContext';
 import { Header } from './components/Header';
 import { MarketTicker } from './components/MarketTicker';
+import { AdminApplicationActivity } from './components/AdminApplicationActivity';
 const LandingPageView = lazy(() => import('./components/LandingPageView').then((m) => ({ default: m.LandingPageView })));
 const DashboardView = lazy(() => import('./components/DashboardView').then((m) => ({ default: m.DashboardView })));
 const StrategyBuilderView = lazy(() => import('./components/StrategyBuilderView').then((m) => ({ default: m.StrategyBuilderView })));
@@ -12,6 +13,7 @@ const QuantAnalyticsView = lazy(() => import('./components/QuantAnalyticsView').
 const InstitutionalOptionsPortal = lazy(() => import('./components/InstitutionalOptionsPortal').then((m) => ({ default: m.InstitutionalOptionsPortal })));
 const AdminView = lazy(() => import('./components/AdminView').then((m) => ({ default: m.AdminView })));
 const AdminMarketWorkspace = lazy(() => import('./components/AdminMarketWorkspace').then((m) => ({ default: m.AdminMarketWorkspace })));
+const AdminOptionsDatabase = lazy(() => import('./components/AdminOptionsDatabase').then((m) => ({ default: m.AdminOptionsDatabase })));
 const ProfileView = lazy(() => import('./components/ProfileView').then((m) => ({ default: m.ProfileView })));
 const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
 import { SubscriptionModal } from './components/SubscriptionModal';
@@ -43,10 +45,12 @@ const AppContent: React.FC = () => {
     setIsAuthModalOpen,
     setIsUpgradeModalOpen,
     isLiveFeedActive,
+    marketSessionOpen,
     logout,
   } = useTrading();
 
   const [currentTab, setCurrentTabState] = useState<string>(() => resolveInitialTab(isAuthenticated));
+  const [visitedTabs, setVisitedTabs] = useState<string[]>(() => [resolveInitialTab(isAuthenticated)]);
   const [backtestStrategy, setBacktestStrategy] = useState<Strategy | undefined>(undefined);
   const [liveDeployStrategy, setLiveDeployStrategy] = useState<Strategy | null>(null);
 
@@ -74,6 +78,10 @@ const AppContent: React.FC = () => {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, [isAuthenticated]);
+
+  useEffect(() => {
+    setVisitedTabs((visited) => visited.includes(currentTab) ? visited : [...visited, currentTab]);
+  }, [currentTab]);
 
   // Enforce strict authentication & tab routing:
   // 1. If not authenticated, force 'landing'
@@ -128,7 +136,7 @@ const AppContent: React.FC = () => {
 
   const isAdminAuthorized = isAuthenticated && currentUser.role === 'admin';
   const workspaceNav: Array<{ tab: string; label: string; Icon: LucideIcon }> = currentUser.role === 'admin'
-    ? [{ tab: 'admin', label: 'Overview', Icon: LayoutDashboard }, { tab: 'admin-data', label: 'Historical Data', Icon: Database }, { tab: 'admin-backtest', label: 'Backtest', Icon: BarChart3 }, { tab: 'settings', label: 'Data & settings', Icon: Settings2 }]
+    ? [{ tab: 'admin', label: 'Overview', Icon: LayoutDashboard }, { tab: 'admin-data', label: 'Options database', Icon: Database }, { tab: 'admin-backtest', label: 'Backtest', Icon: BarChart3 }, { tab: 'settings', label: 'Data & settings', Icon: Settings2 }]
     : [
       { tab: 'dashboard', label: 'Trading desk', Icon: LayoutDashboard }, { tab: 'studio', label: 'Strategy builder', Icon: SlidersHorizontal },
       { tab: 'backtest', label: 'Backtests', Icon: BarChart3 }, { tab: 'options', label: 'Options chain', Icon: ChartCandlestick },
@@ -153,13 +161,13 @@ const AppContent: React.FC = () => {
               {workspaceNav.map(({ tab, label, Icon }) => <button key={tab} type="button" aria-current={currentTab === tab ? 'page' : undefined} onClick={() => navigateToTab(tab)} className={`flex min-h-11 shrink-0 items-center gap-3 rounded-lg px-3 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 lg:w-full ${currentTab === tab ? 'bg-emerald-400/10 text-emerald-200 ring-1 ring-inset ring-emerald-300/20' : 'text-slate-400 hover:bg-slate-800/70 hover:text-white'}`}><Icon className="h-4 w-4" aria-hidden="true"/><span>{label}</span>{tab === 'backtest' && <span className="ml-auto hidden rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400 lg:inline">LAB</span>}</button>)}
             </nav>
             <div className="mt-auto hidden border-t border-slate-800 pt-4 lg:block">
-              <div className="mb-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3"><div className="flex items-center gap-2 text-xs font-semibold text-white"><span className="h-2 w-2 rounded-full bg-emerald-400"/>{isLiveFeedActive ? 'Market data live' : 'Market data offline'}</div><p className="mt-1 text-[11px] leading-4 text-slate-400">Virtual mode · No broker orders</p></div>
+              <div className="mb-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3"><div className="flex items-center gap-2 text-xs font-semibold text-white"><span className={`h-2 w-2 rounded-full ${isLiveFeedActive ? 'bg-emerald-400' : marketSessionOpen === false ? 'bg-amber-300' : 'bg-rose-400'}`}/>{isLiveFeedActive ? 'Market data live' : marketSessionOpen === false ? 'Market closed' : 'Market data offline'}</div><p className="mt-1 text-[11px] leading-4 text-slate-400">Virtual mode · No broker orders</p></div>
               <div className="flex items-center gap-2 px-1"><div className="min-w-0 flex-1"><p className="truncate text-xs font-semibold text-slate-200">{currentUser.name}</p><p className="truncate text-[11px] text-slate-500">{currentUser.tier.toUpperCase()} plan</p></div><button type="button" onClick={logout} aria-label="Sign out" title="Sign out" className="grid h-10 w-10 place-items-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"><LogOut className="h-4 w-4"/></button></div>
             </div>
           </div>
         </aside>}
         <div className="min-w-0">
-          {isAuthenticated && <div className="sticky top-0 z-20 flex h-14 items-center justify-between border-b border-slate-800 bg-[#080D17]/95 px-4 backdrop-blur sm:px-7"><div><p className="text-[10px] font-semibold uppercase tracking-[.16em] text-slate-500">Workspace / {currentTab}</p><p className="text-sm font-semibold capitalize text-white">{currentTab === 'dashboard' ? 'Trading desk' : currentTab}</p></div><div className="flex items-center gap-2 text-xs text-slate-400"><span className={`h-2 w-2 rounded-full ${isLiveFeedActive ? 'bg-emerald-400' : 'bg-rose-400'}`}/>{isLiveFeedActive ? 'Live data' : 'Feed unavailable'}<span className="hidden sm:inline">· virtual only</span></div></div>}
+          {isAuthenticated && <div className="sticky top-0 z-20 flex h-14 items-center justify-between border-b border-slate-800 bg-[#080D17]/95 px-4 backdrop-blur sm:px-7"><div><p className="text-[10px] font-semibold uppercase tracking-[.16em] text-slate-500">Workspace / {currentTab}</p><p className="text-sm font-semibold capitalize text-white">{currentTab === 'dashboard' ? 'Trading desk' : currentTab}</p></div><div className="flex items-center gap-2 text-xs text-slate-400"><span className={`h-2 w-2 rounded-full ${isLiveFeedActive ? 'bg-emerald-400' : marketSessionOpen === false ? 'bg-amber-300' : 'bg-rose-400'}`}/>{isLiveFeedActive ? 'Live data' : marketSessionOpen === false ? 'Market closed' : 'Feed unavailable'}<span className="hidden sm:inline">· virtual only</span></div></div>}
           {isAuthenticated && <MarketTicker />}
           <main className="min-w-0 px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
         <Suspense fallback={<div role="status" className="mx-auto max-w-xl rounded-xl border border-slate-800 bg-slate-950/70 p-8 text-center text-sm text-slate-300">Loading workspace…</div>}>
@@ -196,11 +204,14 @@ const AppContent: React.FC = () => {
               <AISuggestionBoxView onDeploySuggestedBot={handleDeploySuggestedBot} />
             )}
 
-            {currentTab === 'backtest' && (
-              <BacktestView
+            {(currentTab === 'backtest' || visitedTabs.includes('backtest')) && (
+              <div className={currentTab === 'backtest' ? '' : 'hidden'}>
+                <BacktestView
+                key={`backtest:${currentUser.id}:${backtestStrategy?.id || 'draft'}`}
                 initialStrategy={backtestStrategy}
                 onDeployLive={handleOpenLiveDeploy}
               />
+              </div>
             )}
 
             {currentTab === 'chart' && <InteractiveChartView />}
@@ -213,10 +224,9 @@ const AppContent: React.FC = () => {
               <SettingsView onNavigateToProfile={() => navigateToTab('profile')} />
             )}
 
-            {currentTab === 'admin' && (
-              isAdminAuthorized ? (
-                <AdminView />
-              ) : (
+            {(currentTab === 'admin' || visitedTabs.includes('admin')) && (
+              <div className={currentTab === 'admin' ? '' : 'hidden'}>
+                {isAdminAuthorized ? <AdminView key={`admin:${currentUser.id}`} /> : (
                 <div className="bg-[#0F172A] border border-slate-800 rounded-2xl p-8 max-w-lg mx-auto my-12 text-center space-y-4">
                   <div className="w-12 h-12 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-400 flex items-center justify-center mx-auto">
                     <Shield className="w-6 h-6" />
@@ -236,13 +246,19 @@ const AppContent: React.FC = () => {
                     <span>Sign In as Administrator</span>
                   </button>
                 </div>
-              )
+                )}
+              </div>
             )}
 
-            {(currentTab === 'admin-data' || currentTab === 'admin-backtest') && (
-              isAdminAuthorized
-                ? <AdminMarketWorkspace mode={currentTab === 'admin-data' ? 'download' : 'backtest'} />
-                : <div role="alert" className="mx-auto max-w-lg rounded-xl border border-amber-700/50 bg-amber-950/30 p-6 text-sm text-amber-100">Administrator credentials are required to access historical data downloads and admin backtests.</div>
+            {(currentTab === 'admin-data' || visitedTabs.includes('admin-data')) && (
+              <div className={currentTab === 'admin-data' ? '' : 'hidden'}>
+                {isAdminAuthorized ? <AdminOptionsDatabase key={`admin-data:${currentUser.id}`} ownerId={currentUser.id} active={currentTab === 'admin-data'} /> : <div role="alert" className="mx-auto max-w-lg rounded-xl border border-amber-700/50 bg-amber-950/30 p-6 text-sm text-amber-100">Administrator credentials are required to access the options database.</div>}
+              </div>
+            )}
+            {(currentTab === 'admin-backtest' || visitedTabs.includes('admin-backtest')) && (
+              <div className={currentTab === 'admin-backtest' ? '' : 'hidden'}>
+                {isAdminAuthorized ? <AdminMarketWorkspace key={`admin-backtest:${currentUser.id}`} ownerId={currentUser.id} mode="backtest" active={currentTab === 'admin-backtest'} /> : <div role="alert" className="mx-auto max-w-lg rounded-xl border border-amber-700/50 bg-amber-950/30 p-6 text-sm text-amber-100">Administrator credentials are required to access historical data downloads and admin backtests.</div>}
+              </div>
             )}
           </>
         )}
@@ -252,6 +268,7 @@ const AppContent: React.FC = () => {
       </div>
 
       {/* Unified Sign In / Login Modal (Trader & Admin) */}
+      {isAdminAuthorized && <AdminApplicationActivity key={`activity:${currentUser.id}`} />}
       <AuthModal
         onSuccessRedirect={(role) => {
           if (role === 'admin') {

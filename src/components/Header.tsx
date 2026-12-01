@@ -36,6 +36,7 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, setCurrentTab }) => 
     setActiveSegment,
     setIsUpgradeModalOpen,
     isLiveFeedActive,
+    marketSessionOpen,
     liveFeedLatency,
     setIsDataManagerOpen,
     setIsKillSwitchModalOpen,
@@ -403,7 +404,7 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, setCurrentTab }) => 
                     Data:{' '}
                     DhanHQ{' '}
                     (
-                    {isLiveFeedActive ? `${liveFeedLatency}ms` : 'Unavailable'}
+                    {isLiveFeedActive ? `${liveFeedLatency}ms` : marketSessionOpen === false ? 'Market closed' : 'Unavailable'}
                     )
                   </span>
                 </button>

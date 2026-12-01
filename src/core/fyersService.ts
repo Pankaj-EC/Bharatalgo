@@ -17,6 +17,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { Candle, StrategyOptionLeg } from '../types/trading';
+import { getDataFilePath, getProjectRootDirectory } from './dataDirectory';
 import {
   INSTRUMENT_REGISTRY,
   FYERS_SYMBOL_MAP,
@@ -30,9 +31,11 @@ import {
 } from './realMarketDataEngine';
 import { isFyersAuthFailureResponse } from './fyersTokenGuard';
 import {
+  getFnoDailyApiUsage,
   readFnoExpiredContracts,
   readFnoExpiryDates,
   readFnoOptionSeries,
+  reserveFnoDailyApiRequest,
   writeFnoExpiredContracts,
   writeFnoExpiryDates,
   writeFnoOptionSeries,
@@ -80,20 +83,30 @@ export interface FyersDateChunk {
   rangeToSec: number;
 }
 
-const FYERS_SESSION_FILE = path.resolve(process.cwd(), 'data', 'fyers_session.json');
+const fyersSessionFile = () => getDataFilePath('fyers_session.json');
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 // Standard data access is also capped at 50 requests/minute. Keep this process
 // below that rolling limit (46/minute), with some headroom for clock jitter.
 const FYERS_DATA_REQUEST_INTERVAL_MS = 1_300;
 const FYERS_RATE_LIMIT_COOLDOWN_MS = 60_000;
+const FYERS_EXPIRED_HISTORY_QUOTA_KEY = 'fyers-expired-fno-intraday';
 let fyersDataRequestQueue: Promise<void> = Promise.resolve();
 let nextFyersDataRequestAt = 0;
+const fyersExpiredMetadataInFlight = new Map<string, Promise<any>>();
+const fyersExpiredMetadataCache = new Map<string, any>();
 
 let runtimeSession: FyersSessionRecord | null = null;
 let sessionLoadedFromDisk = false;
 
-async function fyersDataFetch(input: string | URL, init?: RequestInit): Promise<Response> {
+function throwIfFyersRequestCancelled(cancelled?: () => boolean) {
+  if (cancelled?.()) throw new Error('Fyers history task cancelled.');
+}
+
+async function fyersDataFetch(input: string | URL, init?: RequestInit, cancelled?: () => boolean): Promise<Response> {
   const scheduled = fyersDataRequestQueue.then(async () => {
+    throwIfFyersRequestCancelled(cancelled);
+    if (isFyersExpiredHistoryRequest(input)) await reserveFyersExpiredHistoryQuota(cancelled);
+    throwIfFyersRequestCancelled(cancelled);
     while (Date.now() < nextFyersDataRequestAt) {
       await new Promise((resolve) => setTimeout(resolve, nextFyersDataRequestAt - Date.now()));
     }
@@ -113,6 +126,57 @@ async function fyersDataFetch(input: string | URL, init?: RequestInit): Promise<
   return response;
 }
 
+function istDateKey(epochMs = Date.now()): string {
+  return new Date(epochMs).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+function nextIstMidnightEpoch(epochMs = Date.now()): number {
+  const istNow = new Date(epochMs + IST_OFFSET_MS);
+  const midnightIstAsUtc = Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate() + 1);
+  return midnightIstAsUtc - IST_OFFSET_MS;
+}
+
+function fyersExpiredDailyLimit(): number {
+  const raw = process.env.FYERS_EXPIRED_FNO_DAILY_LIMIT ?? readServerEnvFallback('FYERS_EXPIRED_FNO_DAILY_LIMIT');
+  if (raw === undefined || raw.trim() === '') return 10; // conservative default: FYERS Standard expired-intraday allowance
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 10;
+}
+
+function isFyersExpiredHistoryRequest(input: string | URL): boolean {
+  try {
+    const url = input instanceof URL ? input : new URL(String(input));
+    return url.pathname.endsWith('/history/fno/expired/historical-data');
+  } catch { return false; }
+}
+
+export function reserveFyersExpiredHistoryQuotaRequest(epochMs = Date.now()) {
+  const limit = fyersExpiredDailyLimit();
+  if (limit <= 0) return {allowed:true,used:0,remaining:Number.POSITIVE_INFINITY};
+  const usageDate = istDateKey(epochMs);
+  const reservation = reserveFnoDailyApiRequest(FYERS_EXPIRED_HISTORY_QUOTA_KEY, usageDate, limit);
+  if (!reservation.allowed) {
+    const retryAt = new Date(nextIstMidnightEpoch(epochMs)).toLocaleString('en-IN', {timeZone:'Asia/Kolkata',hour12:false});
+    throw new Error(`FYERS expired-history daily request limit reached (${reservation.used}/${limit}); resume after ${retryAt} IST.`);
+  }
+  return reservation;
+}
+
+function reserveFyersExpiredHistoryQuota(cancelled?: () => boolean): void {
+  throwIfFyersRequestCancelled(cancelled);
+  reserveFyersExpiredHistoryQuotaRequest();
+}
+
+/** Local account-plan quota status. The configured limit defaults to FYERS Standard's 10 expired intraday requests/day. */
+export function getFyersExpiredFnoQuotaStatus(epochMs = Date.now()) {
+  const limit = fyersExpiredDailyLimit();
+  const date = istDateKey(epochMs);
+  const used = limit > 0 ? getFnoDailyApiUsage(FYERS_EXPIRED_HISTORY_QUOTA_KEY, date) : 0;
+  return { limit:limit || null, used, remaining:limit > 0 ? Math.max(0,limit-used) : null,
+    usageDate:date, resetAt:new Date(nextIstMidnightEpoch(epochMs)).toISOString(),
+    source:'Local request counter; provider-side calls from outside this app are not included.' };
+}
+
 function isPlaceholderValue(val: string | undefined): boolean {
   if (!val) return true;
   const trimmed = val.trim();
@@ -124,8 +188,8 @@ function isPlaceholderValue(val: string | undefined): boolean {
  */
 function readServerEnvFallback(key: string): string {
   const candidates = [
-    path.resolve(process.cwd(), '.env'),
-    path.resolve(process.cwd(), '.env.example'),
+    path.join(getProjectRootDirectory(), '.env'),
+    path.join(getProjectRootDirectory(), '.env.example'),
   ];
 
   for (const filePath of candidates) {
@@ -208,8 +272,9 @@ function loadSessionFromDisk(): FyersSessionRecord | null {
   if (sessionLoadedFromDisk) return runtimeSession;
   sessionLoadedFromDisk = true;
   try {
-    if (!fs.existsSync(FYERS_SESSION_FILE)) return null;
-    const raw = fs.readFileSync(FYERS_SESSION_FILE, 'utf-8');
+    const filePath=fyersSessionFile();
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(raw) as FyersSessionRecord;
     if (parsed && parsed.accessToken) {
       runtimeSession = parsed;
@@ -223,11 +288,7 @@ function loadSessionFromDisk(): FyersSessionRecord | null {
 
 function saveSessionToDisk(record: FyersSessionRecord): void {
   try {
-    const dir = path.dirname(FYERS_SESSION_FILE);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    fs.writeFileSync(FYERS_SESSION_FILE, JSON.stringify(record, null, 2), 'utf-8');
+    fs.writeFileSync(fyersSessionFile(), JSON.stringify(record, null, 2), 'utf-8');
   } catch (err) {
     console.warn('Could not persist Fyers daily session:', err);
   }
@@ -259,8 +320,8 @@ export function clearFyersRuntimeSession(): void {
   sessionLoadedFromDisk = true;
   delete process.env.FYERS_ACCESS_TOKEN;
   try {
-    if (fs.existsSync(FYERS_SESSION_FILE)) {
-      fs.unlinkSync(FYERS_SESSION_FILE);
+    if (fs.existsSync(fyersSessionFile())) {
+      fs.unlinkSync(fyersSessionFile());
     }
   } catch {
     // ignore unlink error
@@ -823,7 +884,8 @@ export async function fetchFyersHistoricalCandles(
   symbol: string,
   range: string = '1y',
   interval: ValidTimeframe | string = '1d',
-  dateRange?: { from: string; to: string }
+  dateRange?: { from: string; to: string },
+  signal?: AbortSignal,
 ): Promise<Candle[] | null> {
   if (!isFyersConfigured()) return null;
 
@@ -839,8 +901,11 @@ export async function fetchFyersHistoricalCandles(
 
   for (const chunk of chunks) {
     try {
+      if (signal?.aborted) throw new Error('Fyers history task cancelled.');
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 10000);
+      const abortFromCaller = () => controller.abort();
+      signal?.addEventListener('abort', abortFromCaller, { once: true });
       const params = new URLSearchParams({
         symbol: fyersSymbol,
         resolution,
@@ -851,14 +916,19 @@ export async function fetchFyersHistoricalCandles(
       });
 
       const url = `${cfg.dataBaseUrl}/history?${params.toString()}`;
-      const res = await fyersDataFetch(url, {
-        method: 'GET',
-        headers: {
-          Authorization: getFyersAuthHeader(),
-        },
-        signal: controller.signal,
-      });
-      clearTimeout(timeout);
+      let res: Response;
+      try {
+        res = await fyersDataFetch(url, {
+          method: 'GET',
+          headers: {
+            Authorization: getFyersAuthHeader(),
+          },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
+        signal?.removeEventListener('abort', abortFromCaller);
+      }
 
       if (!res.ok) {
         const responseText = await res.text().catch(() => '');
@@ -875,6 +945,7 @@ export async function fetchFyersHistoricalCandles(
         throw new Error(`Fyers returned no valid candle payload for ${fyersSymbol} ${resolution}${body?.code !== undefined ? ` (code ${body.code})` : ''}: ${detail}`);
       }
     } catch (err) {
+      if (signal?.aborted) throw new Error('Fyers history task cancelled.');
       console.warn(`Fyers history chunk error (${fyersSymbol} ${resolution}):`, err);
       throw err;
     }
@@ -920,8 +991,10 @@ export async function fetchFyersExpiredFnoCandles(
   contractSymbol: string,
   rangeFrom: string,
   rangeTo: string,
-  interval: ValidTimeframe | string
+  interval: ValidTimeframe | string,
+  cancelled?: () => boolean,
 ): Promise<Candle[]> {
+  throwIfFyersRequestCancelled(cancelled);
   const symbol = (contractSymbol || '').trim().toUpperCase();
   if (!/^(NSE|BSE|MCX):[A-Z0-9.]+(CE|PE|FUT)$/.test(symbol)) {
     throw new Error('Invalid Fyers derivative contract symbol. Use the exact symbol returned by FYERS.');
@@ -945,7 +1018,7 @@ export async function fetchFyersExpiredFnoCandles(
   });
   const response = await fyersDataFetch(`${cfg.dataBaseUrl}/history/fno/expired/historical-data?${params}`, {
     headers: { Authorization: getFyersAuthHeader() },
-  });
+  }, cancelled);
   const body: any = await response.json().catch(() => null);
   if (!response.ok || body?.s === 'error') {
     const message = typeof body?.message === 'string' ? body.message : 'request failed';
@@ -968,12 +1041,19 @@ export async function fetchFyersExpiredFnoCandles(
   return candles;
 }
 
-async function fetchFyersExpiredJson(pathname: string, params: URLSearchParams, requestLabel = ''): Promise<any> {
+async function fetchFyersExpiredJson(pathname: string, params: URLSearchParams, requestLabel = '', cancelled?: () => boolean): Promise<any> {
+  throwIfFyersRequestCancelled(cancelled);
   if (!isFyersConfigured()) throw new Error('Fyers session is not configured or has expired.');
+  const requestKey = `${pathname}?${params.toString()}`;
+  const cached = fyersExpiredMetadataCache.get(requestKey);
+  if (cached) return cached;
+  const inFlight = fyersExpiredMetadataInFlight.get(requestKey);
+  if (inFlight) return inFlight;
+  const request = (async () => {
   const cfg = getFyersConfig();
   const response = await fyersDataFetch(`${cfg.dataBaseUrl}/history/fno/expired/${pathname}?${params}`, {
     headers: { Authorization: getFyersAuthHeader() },
-  });
+  }, cancelled);
   const body: any = await response.json().catch(() => null);
   if (!response.ok || body?.s === 'error') {
     const message = typeof body?.message === 'string'
@@ -988,7 +1068,15 @@ async function fetchFyersExpiredJson(pathname: string, params: URLSearchParams, 
   if (body?.s !== 'ok') {
     throw new Error(`Fyers ${pathname} returned an unexpected response${requestLabel ? ` for ${requestLabel}` : ''}: ${JSON.stringify(body)}`);
   }
+  fyersExpiredMetadataCache.set(requestKey, body);
   return body;
+  })();
+  fyersExpiredMetadataInFlight.set(requestKey, request);
+  try {
+    return await request;
+  } finally {
+    if (fyersExpiredMetadataInFlight.get(requestKey) === request) fyersExpiredMetadataInFlight.delete(requestKey);
+  }
 }
 
 async function fetchFyersOptionChain(underlyingSymbol: string, expiryEpoch?: string): Promise<any> {
@@ -1064,8 +1152,10 @@ export async function fetchFyersExpiredOptionSeries(
   spotCandles: Candle[],
   rangeFrom: string,
   rangeTo: string,
-  interval: ValidTimeframe | string
+  interval: ValidTimeframe | string,
+  options: { expiredOnly?: boolean; cancelled?: () => boolean; signal?: AbortSignal } = {},
 ): Promise<Candle[]> {
+  throwIfFyersRequestCancelled(options.cancelled);
   if (!spotCandles.length) throw new Error('Underlying Fyers candles are required to select historical option strikes.');
   if (leg.optionType === 'FUT') throw new Error('Futures legs use the standard Fyers history endpoint and cannot be fetched by the expired options selector.');
   if (leg.strikeSelection === 'DELTA_CLOSEST') {
@@ -1085,6 +1175,7 @@ export async function fetchFyersExpiredOptionSeries(
     nowIstForChain.getUTCFullYear(), nowIstForChain.getUTCMonth(), nowIstForChain.getUTCDate()
   )).toISOString().slice(0, 10);
   if (rangeTo >= todayIstForChain) {
+    throwIfFyersRequestCancelled(options.cancelled);
     const currentChainData = await fetchFyersOptionChain(underlyingSymbol);
     for (const expiry of currentChainData.expiryData || []) {
       const isoDate = parseFyersExpiryDate(String(expiry.date || ''));
@@ -1100,6 +1191,7 @@ export async function fetchFyersExpiredOptionSeries(
   const yesterdayEndUtcMs = istTodayStartUtcMs - 1000;
   const expiryCalendarToMs = Math.min(toMs, yesterdayEndUtcMs);
   for (let cursor = fromMs; cursor <= expiryCalendarToMs;) {
+    throwIfFyersRequestCancelled(options.cancelled);
     const end = Math.min(expiryCalendarToMs, cursor + maxExpiryRequestDays * 86400000 - 1);
     const requestFromDate = new Date(cursor).toISOString().slice(0, 10);
     const requestToDate = new Date(end).toISOString().slice(0, 10);
@@ -1118,7 +1210,8 @@ export async function fetchFyersExpiredOptionSeries(
     const body = await fetchFyersExpiredJson(
       'expiry-dates',
       params,
-      `${underlyingSymbol} ${requestFromDate} to ${requestToDate} (date_format=1)`
+      `${underlyingSymbol} ${requestFromDate} to ${requestToDate} (date_format=1)`,
+      options.cancelled,
     );
     const fetchedExpiries = body?.data?.expiry_dates?.options || [];
     writeFnoExpiryDates(underlyingSymbol, requestFromDate, requestToDate, fetchedExpiries);
@@ -1141,6 +1234,7 @@ export async function fetchFyersExpiredOptionSeries(
   const nextExpiry = leg.expiryType === 'NEXT_WEEKLY' || leg.expiryType === 'NEXT_MONTHLY';
 
   for (let periodIndex = 0; periodIndex < periodExpiries.length; periodIndex++) {
+    throwIfFyersRequestCancelled(options.cancelled);
     const targetIndex = periodIndex + (nextExpiry ? 1 : 0);
     if (targetIndex >= periodExpiries.length) continue;
     const periodExpiry = periodExpiries[periodIndex];
@@ -1155,6 +1249,7 @@ export async function fetchFyersExpiredOptionSeries(
     const contractExpiryTs = Date.parse(`${contractExpiry}T23:59:59Z`);
     let optionContracts: string[];
     let contractIsActive = contractExpiryTs > Date.now();
+    if (options.expiredOnly && contractIsActive) continue;
     if (contractIsActive) {
       const expiryEpoch = activeExpiryEpochs.get(contractExpiry);
       if (!expiryEpoch) throw new Error(`Fyers option chain does not list the selected active expiry ${contractExpiry}.`);
@@ -1169,7 +1264,7 @@ export async function fetchFyersExpiredOptionSeries(
       } else {
         const contractParams = new URLSearchParams({ symbol: underlyingSymbol, expiry_date: contractExpiry });
         try {
-          const contractsBody = await fetchFyersExpiredJson('underlying-symbols', contractParams);
+          const contractsBody = await fetchFyersExpiredJson('underlying-symbols', contractParams, '', options.cancelled);
           optionContracts = contractsBody?.data?.contracts?.options || [];
           writeFnoExpiredContracts(underlyingSymbol, contractExpiry, optionContracts);
         } catch (error) {
@@ -1227,7 +1322,8 @@ export async function fetchFyersExpiredOptionSeries(
                 candidate.symbol,
                 fetchRange,
                 interval,
-                { from: contractStart, to: contractEnd }
+                { from: contractStart, to: contractEnd },
+                options.signal,
               ) || [];
               const startMs = Date.parse(`${contractStart}T00:00:00Z`);
               const endMs = Date.parse(`${contractEnd}T23:59:59Z`);
@@ -1235,7 +1331,7 @@ export async function fetchFyersExpiredOptionSeries(
             }
           );
         } else {
-          candidateCandles = await fetchFyersExpiredFnoCandles(candidate.symbol, contractStart, contractEnd, interval);
+          candidateCandles = await fetchFyersExpiredFnoCandles(candidate.symbol, contractStart, contractEnd, interval, options.cancelled);
         }
       } catch (error) {
         // Expired-contract history can be unavailable or rejected for a particular
@@ -1267,11 +1363,35 @@ export async function fetchFyersExpiredOptionSeries(
       // Preserve the remaining real series. The caller reports and skips this gap.
       continue;
     }
-    for (const candle of candles) output.set(candle.timestamp, { ...candle, contractSymbol: chosenSymbol });
+    const chosenStrike = parseContractStrike(chosenSymbol) || undefined;
+    for (const candle of candles) output.set(candle.timestamp, {
+      ...candle, contractSymbol: chosenSymbol, expiryDate: contractExpiry, strike: chosenStrike,
+    });
   }
 
   const underlyingTimestamps = new Set(spotCandles.map((candle) => candle.timestamp));
   return Array.from(output.values())
     .filter((candle) => underlyingTimestamps.has(candle.timestamp))
     .sort((a, b) => a.timestamp - b.timestamp);
+}
+
+/** Map a canonical ATM offset to FYERS' exact contract selection for an option side. */
+export function fyersStrikeSelectionForOffset(optionType:'CE'|'PE',offset:number):string {
+  if(!Number.isInteger(offset)||Math.abs(offset)>20)throw new Error('FYERS expired option retrieval supports ATM offsets from -20 through +20.');
+  if(offset===0)return 'ATM';
+  const isItm=optionType==='CE'?offset<0:offset>0;
+  return `${isItm?'ITM':'OTM'}_${Math.abs(offset)}`;
+}
+
+/** Fetch one ATM-relative series from actual expired FYERS contracts only. */
+export async function fetchFyersExpiredOptionOffsetSeries(input: {
+  underlying: string; optionType: 'CE'|'PE'; offset: number; cycle: 'WEEKLY'|'MONTHLY'; expiryStep?: 0|1;
+  spotCandles: Candle[]; from: string; to: string; interval: ValidTimeframe|string; cancelled?: () => boolean; signal?: AbortSignal;
+}): Promise<Candle[]> {
+  const {underlying,optionType,offset,cycle,spotCandles,from,to,interval,cancelled,signal}=input;
+  const expiryStep=input.expiryStep??0;
+  const strikeSelection = fyersStrikeSelectionForOffset(optionType,offset);
+  return fetchFyersExpiredOptionSeries(underlying,{
+    optionType,expiryType:cycle==='MONTHLY'?(expiryStep?'NEXT_MONTHLY':'CURRENT_MONTHLY'):(expiryStep?'NEXT_WEEKLY':'CURRENT_WEEKLY'),strikeSelection,
+  } as StrategyOptionLeg,spotCandles,from,to,interval,{expiredOnly:true,cancelled,signal});
 }

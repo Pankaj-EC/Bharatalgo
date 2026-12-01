@@ -101,6 +101,23 @@ describe('AlgoTest-Style Backtest Parameters & Prompt Synthesis', () => {
     assert.equal(built.backtestConfig?.overallStopLoss.value, 4500);
     assert.equal(built.multiLegs?.[0]?.quantity, 650);
 
+    const exactLeg = { ...base.multiLegs![0], strikeSelection: 'POINTS_OFFSET' as const, strikePrice: 24800 };
+    const exactStrikeBuilt = buildStrategyFromAlgoParams({
+      name: base.name,
+      description: base.description,
+      symbol: 'NIFTY',
+      segment: 'FNO',
+      timeframe: '1m',
+      strategyType: 'MULTI_LEG_OPTIONS',
+      params,
+      legs: [exactLeg],
+      indicators: base.indicators,
+      entryRules: base.entryRules,
+      exitRules: base.exitRules,
+    });
+    assert.equal(exactStrikeBuilt.multiLegs?.[0]?.strikeSelection, 'POINTS_OFFSET');
+    assert.equal(exactStrikeBuilt.multiLegs?.[0]?.strikePrice, 24800);
+
     const syntheticCandles: Candle[] = Array.from({ length: 90 }, (_, i) => {
       const ts = Date.parse('2026-01-01T09:15:00Z') + i * 86400000;
       const basePx = 24800 + Math.sin(i / 4) * 180;
@@ -118,6 +135,7 @@ describe('AlgoTest-Style Backtest Parameters & Prompt Synthesis', () => {
     const sim = generateSimulationTimeline(built, syntheticCandles, {
       startDate: '2026-01-10',
       endDate: '2026-03-20',
+      allowSyntheticFnoFixtures: true,
     });
 
     assert.ok(sim.ticks.length >= 60 && sim.ticks.length <= 75, 'Should only evaluate filtered window bars');

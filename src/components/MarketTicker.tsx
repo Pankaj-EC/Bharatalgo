@@ -4,13 +4,15 @@ import { ArrowUpRight, ArrowDownRight } from 'lucide-react';
 import { Rupee } from './Currency';
 
 export const MarketTicker: React.FC = () => {
-  const { instruments, selectedInstrument, setSelectedInstrument, isLiveFeedActive, liveFeedError } = useTrading();
+  const { instruments, selectedInstrument, setSelectedInstrument, isLiveFeedActive, marketSessionOpen, liveFeedError } = useTrading();
+  const feedLabel = isLiveFeedActive ? 'MARKET LIVE' : marketSessionOpen === false ? 'MARKET CLOSED' : 'MARKET UNAVAILABLE';
+  const feedColor = isLiveFeedActive ? 'text-emerald-400' : marketSessionOpen === false ? 'text-amber-300' : 'text-rose-300';
 
   return (
     <div className="bg-[#090D16] border-b border-slate-800/80 overflow-x-auto scrollbar-none py-2 px-4 sm:px-6">
       <div className="max-w-7xl mx-auto flex items-center gap-4 min-w-max">
-        <div className={`text-[10px] font-semibold whitespace-nowrap ${isLiveFeedActive ? 'text-emerald-400' : 'text-rose-300'}`} title={liveFeedError || 'Live market feed status'}>
-          {isLiveFeedActive ? 'MARKET LIVE' : 'MARKET UNAVAILABLE'}
+        <div className={`text-[10px] font-semibold whitespace-nowrap ${feedColor}`} title={liveFeedError || (marketSessionOpen === false ? 'Showing Dhan’s last returned prices while the market is closed.' : 'Live market feed status')}>
+          {feedLabel}
         </div>
         {instruments.map((inst) => {
           const isSelected = selectedInstrument.symbol === inst.symbol;

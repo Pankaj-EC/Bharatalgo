@@ -121,7 +121,7 @@ export function parseStrategyPromptFallback(
     /(?:increases\s*to|price\s*reaches|hits?|increases\s*by)\s*(?:inr|rs\.?|₹)?\s*(\d+(?:\.\d+)?)/i
   );
   const triggerPrice = priceThresholdMatch ? parseFloat(priceThresholdMatch[1]) : undefined;
-  const explicitCrossMatch = promptLower.match(/(?:price|premium|ltp|underlying|spot)?\s*(?:cross(?:es|ing)?|break(?:s|ing)?)\s*(above|up|over|below|down|under)\s*(?:at|through|past)?\s*(?:inr|rs\.?|₹)?\s*(\d+(?:\.\d+)?)/i);
+  const explicitCrossMatch = promptLower.match(/(?:price|premium|ltp|underlying|spot)?\s*(?:cross(?:es|ing)?|break(?:s|ing)?)\s*(above|up|over|below|down|under)\s*(?:at|through|past)?\s*(?:inr|rs\.?|₹)?\s*(\d+(?:\.\d+)?)(?![\d.]|\s*(?:ema|sma|rsi|macd|vwap|supertrend|bollinger)\b)/i);
   const effectiveTriggerPrice = triggerPrice ?? (explicitCrossMatch ? Number(explicitCrossMatch[2]) : undefined);
   const isWatchingTrigger = /\bwatch(?:ing)?\b/.test(promptLower);
   const bearishCross = Boolean(explicitCrossMatch && /below|down|under/.test(explicitCrossMatch[1]));
@@ -522,6 +522,10 @@ export function parseStrategyPromptFallback(
     endDate: defaultDates.endDate,
   };
 
+  const entryRuleLogic: 'AND' | 'OR' = strategyType === 'ORB_BREAKOUT' || /\b(or|either)\b/.test(promptLower)
+    ? 'OR'
+    : entryRules.length > 1 ? 'AND' : 'OR';
+
   return {
     id: `strat-${Date.now()}`,
     name: strategyName,
@@ -547,6 +551,8 @@ export function parseStrategyPromptFallback(
     timeframe: resolvedTimeframe,
     productType,
     indicators,
+    entryRuleLogic,
+    exitRuleLogic: 'OR',
     entryRules:
       strategyType === 'ORB_BREAKOUT'
         ? [

@@ -20,6 +20,9 @@ data/admin_export_jobs.sqlite-wal
 data/historical_options.sqlite
 data/historical_options.sqlite-shm
 data/historical_options.sqlite-wal
+data/dhan_historical_options.sqlite
+data/dhan_historical_options.sqlite-shm
+data/dhan_historical_options.sqlite-wal
 data/option_archive_uploads/
 data/exports/
 data/auth.sqlite

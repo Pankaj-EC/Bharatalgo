@@ -2,23 +2,30 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
+import { DHAN_INDEX_OPTION_SYMBOLS } from './dhanOptionFeasibility';
+import { getDataDirectory, getDataFilePath } from './dataDirectory';
 
 export type HistoricalOptionImport = {
-  id: string; ownerId: string; filePath: string; fileName: string; status: 'queued' | 'running' | 'complete' | 'failed';
+  id: string; ownerId: string; filePath: string; fileName: string; symbol: string; status: 'queued' | 'running' | 'complete' | 'failed';
   phase: string; progress: number; total: number; rowsImported: number; rowsSkipped: number;
   rowsMapped: number; updatedAt: number; error: string | null;
 };
 
 export type HistoricalOptionRow = {
-  symbol: 'NIFTY'; optionType: 'CE' | 'PE'; strike: number; tradingDate: string; time: string;
+  symbol: string; optionType: 'CE' | 'PE'; strike: number; tradingDate: string; time: string;
   timestamp: number; underlyingSpot: number | null; offset: number | null;
   open: number; high: number; low: number; close: number; volume: number; sourceFile: string;
 };
 
+const initializedDatabasePaths = new Set<string>();
+
 function openDb() {
-  const dir = path.resolve(process.cwd(), 'data'); fs.mkdirSync(dir, { recursive: true });
-  const db = new DatabaseSync(path.join(dir, 'historical_options.sqlite'));
-  db.exec(`PRAGMA journal_mode=WAL;
+  const filePath = getDataFilePath('historical_options.sqlite');
+  const db = new DatabaseSync(filePath);
+  db.exec('PRAGMA busy_timeout=10000;');
+  if (initializedDatabasePaths.has(filePath)) return db;
+  try {
+    db.exec(`PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS historical_option_candles (
       symbol TEXT NOT NULL, option_type TEXT NOT NULL, strike INTEGER NOT NULL,
       trading_date TEXT NOT NULL, time TEXT NOT NULL, timestamp INTEGER NOT NULL,
@@ -33,7 +40,7 @@ function openDb() {
       id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, file_path TEXT NOT NULL, file_name TEXT NOT NULL,
       status TEXT NOT NULL, phase TEXT NOT NULL, progress INTEGER NOT NULL, total INTEGER NOT NULL,
       rows_imported INTEGER NOT NULL, rows_skipped INTEGER NOT NULL, rows_mapped INTEGER NOT NULL DEFAULT 0,
-      updated_at INTEGER NOT NULL, error TEXT
+      updated_at INTEGER NOT NULL, error TEXT, symbol TEXT NOT NULL DEFAULT 'NIFTY'
     );`);
   const candleColumns = db.prepare('PRAGMA table_info(historical_option_candles)').all() as Array<{ name: string; notnull: number }>;
   if (candleColumns.some(column => ['underlying_spot','strike_offset'].includes(column.name) && column.notnull === 1)) {
@@ -54,23 +61,30 @@ function openDb() {
   }
   const importColumns = db.prepare('PRAGMA table_info(historical_option_import_jobs)').all() as Array<{ name: string }>;
   if (!importColumns.some(column => column.name === 'rows_mapped')) db.exec('ALTER TABLE historical_option_import_jobs ADD COLUMN rows_mapped INTEGER NOT NULL DEFAULT 0');
+  if (!importColumns.some(column => column.name === 'symbol')) db.exec("ALTER TABLE historical_option_import_jobs ADD COLUMN symbol TEXT NOT NULL DEFAULT 'NIFTY'");
+  initializedDatabasePaths.add(filePath);
   return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 function mapImport(row: any): HistoricalOptionImport {
-  return { id: row.id, ownerId: row.owner_id, filePath: row.file_path, fileName: row.file_name,
+  return { id: row.id, ownerId: row.owner_id, filePath: row.file_path, fileName: row.file_name, symbol: row.symbol || 'NIFTY',
     status: row.status, phase: row.phase, progress: row.progress, total: row.total,
     rowsImported: row.rows_imported, rowsSkipped: row.rows_skipped, rowsMapped: row.rows_mapped,
     updatedAt: row.updated_at, error: row.error };
 }
 
-export function createHistoricalOptionImport(ownerId: string, fileName: string, extension: 'zip' | 'txt') {
+export function createHistoricalOptionImport(ownerId: string, fileName: string, extension: 'zip' | 'txt', symbol = 'NIFTY') {
+  const normalizedSymbol = symbol.trim().toUpperCase();
+  if (!(DHAN_INDEX_OPTION_SYMBOLS as readonly string[]).includes(normalizedSymbol)) throw new Error('Unsupported historical index option symbol.');
   const db = openDb(); const id = `imp_${randomBytes(16).toString('hex')}`;
-  const dir = path.resolve(process.cwd(), 'data', 'option_archive_uploads'); fs.mkdirSync(dir, { recursive: true });
-  const filePath = path.join(dir, `${id}.${extension}`); const now = Date.now();
+  const filePath = getDataFilePath('option_archive_uploads',`${id}.${extension}`); const now = Date.now();
   try {
-    db.prepare(`INSERT INTO historical_option_import_jobs(id,owner_id,file_path,file_name,status,phase,progress,total,rows_imported,rows_skipped,rows_mapped,updated_at,error)
-      VALUES(?,?,?,?,'queued','Upload saved',0,0,0,0,0,?,NULL)`).run(id, ownerId, filePath, fileName.slice(0, 180), now);
+    db.prepare(`INSERT INTO historical_option_import_jobs(id,owner_id,file_path,file_name,status,phase,progress,total,rows_imported,rows_skipped,rows_mapped,updated_at,error,symbol)
+      VALUES(?,?,?,?,'queued','Upload saved',0,0,0,0,0,?,NULL,?)`).run(id, ownerId, filePath, fileName.slice(0, 180), now, normalizedSymbol);
     return getHistoricalOptionImport(id, ownerId)!;
   } finally { db.close(); }
 }
@@ -135,7 +149,9 @@ export function countUnmappedHistoricalOptionRows(symbol: string, from: string, 
   } finally { db.close(); }
 }
 
-export function historicalOptionArchiveStatus() {
+export function historicalOptionArchiveStatus(symbol = 'NIFTY') {
+  const normalizedSymbol = symbol.trim().toUpperCase();
+  if (!(DHAN_INDEX_OPTION_SYMBOLS as readonly string[]).includes(normalizedSymbol)) throw new Error('Unsupported historical index option symbol.');
   const db = openDb();
   try {
     const candles = db.prepare(`SELECT COUNT(*) AS rows,SUM(CASE WHEN strike_offset IS NOT NULL THEN 1 ELSE 0 END) AS mappedRows,
@@ -143,9 +159,9 @@ export function historicalOptionArchiveStatus() {
       MIN(CASE WHEN strike_offset IS NOT NULL THEN trading_date END) AS mappedFirstDate,
       MAX(CASE WHEN strike_offset IS NOT NULL THEN trading_date END) AS mappedLastDate,
       MIN(strike_offset) AS minMappedOffset,MAX(strike_offset) AS maxMappedOffset,
-      COUNT(DISTINCT source_file) AS sourceFiles FROM historical_option_candles WHERE symbol='NIFTY'`).get() as any;
-    const imports = db.prepare(`SELECT id,file_name AS fileName,status,phase,progress,total,rows_imported AS rowsImported,
-      rows_skipped AS rowsSkipped,rows_mapped AS rowsMapped,error FROM historical_option_import_jobs ORDER BY updated_at DESC LIMIT 1`).get() as any;
-    return { ...candles, latestImport: imports || null };
+      COUNT(DISTINCT source_file) AS sourceFiles FROM historical_option_candles WHERE symbol=?`).get(normalizedSymbol) as any;
+    const imports = db.prepare(`SELECT id,file_name AS fileName,symbol,status,phase,progress,total,rows_imported AS rowsImported,
+      rows_skipped AS rowsSkipped,rows_mapped AS rowsMapped,error FROM historical_option_import_jobs WHERE symbol=? ORDER BY updated_at DESC LIMIT 1`).get(normalizedSymbol) as any;
+    return { symbol: normalizedSymbol, ...candles, latestImport: imports || null };
   } finally { db.close(); }
 }

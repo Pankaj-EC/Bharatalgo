@@ -71,7 +71,7 @@ export const KillSwitchModal: React.FC = () => {
               Stop Paper Trading
             </h2>
             <p className="text-xs text-rose-300 font-medium">
-              Stops paper bots in this browser
+              Halts paper strategy entries for this account
             </p>
           </div>
         </div>
@@ -79,14 +79,14 @@ export const KillSwitchModal: React.FC = () => {
         <div className="bg-rose-950/30 border border-rose-800/60 rounded-xl p-3.5 space-y-2 text-xs text-slate-200 mb-4">
           <div className="font-semibold text-rose-300 flex items-center gap-1.5">
             <ShieldAlert className="w-4 h-4 shrink-0" />
-            <span>This app has no connected order engine. This action only changes your local paper-trading state:</span>
+            <span>This server-side control only affects this account's paper strategies:</span>
           </div>
           <ul className="space-y-1.5 text-slate-300 pl-5 list-disc">
             <li>
-              Stops <strong className="text-white font-mono">{activeCount}</strong> active/open paper bot{activeCount === 1 ? '' : 's'} in this browser.
+              Halts new entries for <strong className="text-white font-mono">{activeCount}</strong> active/open paper bot{activeCount === 1 ? '' : 's'}.
             </li>
-            <li>The stopped state is saved in this browser and remains until you resume it.</li>
-            <li>No broker orders, positions, or sessions are affected.</li>
+            <li>Open equity paper positions are virtually squared off only when a fresh quote is available; otherwise they stay paused under exit monitoring. Positions without supported exit pricing remain paused for review.</li>
+            <li>No broker orders are sent and broker positions or settings are not changed. The account halt is saved on the server until resumed.</li>
           </ul>
         </div>
 
@@ -96,7 +96,7 @@ export const KillSwitchModal: React.FC = () => {
               htmlFor="kill-switch-password"
               className="block text-xs font-semibold text-slate-300 mb-1.5"
             >
-              Confirm Account Password to Stop Paper Bots
+              Confirm Account Password to Halt Paper Trading
             </label>
             <div className="relative">
               <Lock className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -142,7 +142,7 @@ export const KillSwitchModal: React.FC = () => {
               className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-xs font-extrabold text-white transition-colors flex items-center gap-1.5 shadow-lg"
             >
               <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>{isExecuting ? 'Stopping paper bots...' : 'Stop Paper Bots'}</span>
+              <span>{isExecuting ? 'Halting paper entries...' : 'Halt Paper Entries'}</span>
             </button>
           </div>
         </form>

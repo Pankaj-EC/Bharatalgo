@@ -62,6 +62,8 @@ interface AlgoBacktestParameterWindowProps {
   onStrategyNameChange: (name: string) => void;
   strategyType: StrategyType;
   symbol: string;
+  backtestInterval: string;
+  onBacktestIntervalChange: (interval:string)=>void;
   onSymbolChange: (symbol: string) => void;
   segment: MarketSegment;
   onSegmentChange: (segment: MarketSegment) => void;
@@ -97,6 +99,8 @@ export const AlgoBacktestParameterWindow: React.FC<AlgoBacktestParameterWindowPr
   onStrategyNameChange,
   strategyType,
   symbol,
+  backtestInterval,
+  onBacktestIntervalChange,
   onSymbolChange,
   segment,
   onSegmentChange,
@@ -146,7 +150,9 @@ export const AlgoBacktestParameterWindow: React.FC<AlgoBacktestParameterWindowPr
       : 'ATM'
   );
   const [draftTargetPremium, setDraftTargetPremium] = useState<number>(legs[0]?.targetPremium || 25);
-  const [draftTargetDelta, setDraftTargetDelta] = useState<number>(legs[0]?.targetDelta || 0.25);
+  const [draftTargetDelta, setDraftTargetDelta] = useState<number>(legs[0]?.targetDelta ?? (draftOptionType === 'PE' ? -0.25 : 0.25));
+  const [draftStrikePrice, setDraftStrikePrice] = useState<number>(legs[0]?.strikePrice || 0);
+  const [draftError, setDraftError] = useState('');
 
   const lotSize = getOfficialNseLotSize(symbol, segment);
   const availableSymbols = params.segmentTab === 'INDEX_FNO' ? INDEX_SYMBOLS : STOCK_SYMBOLS;
@@ -172,6 +178,11 @@ export const AlgoBacktestParameterWindow: React.FC<AlgoBacktestParameterWindowPr
   const handleAddDraftLeg = () => {
     const cleanLots = Math.max(1, draftLots || 1);
     const isFut = draftSegmentType === 'FUTURES';
+    if (!isFut && draftCriteria === 'POINTS_OFFSET' && (!Number.isFinite(draftStrikePrice) || draftStrikePrice <= 0)) {
+      setDraftError('Enter a positive exact strike price before adding this leg.');
+      return;
+    }
+    setDraftError('');
     const strikeSel: StrikeSelectionType = isFut
       ? 'ATM'
       : draftCriteria === 'PREMIUM_CLOSEST'
@@ -186,13 +197,14 @@ export const AlgoBacktestParameterWindow: React.FC<AlgoBacktestParameterWindowPr
       id: `leg-${Date.now()}`,
       name: isFut
         ? `${symbol} ${draftAction} FUT`
-        : `${symbol} ${draftAction} ${strikeSel === 'PREMIUM_CLOSEST' ? `₹${draftTargetPremium}` : strikeSel} ${draftOptionType}`,
+        : `${symbol} ${draftAction} ${strikeSel === 'PREMIUM_CLOSEST' ? `₹${draftTargetPremium}` : strikeSel === 'DELTA_CLOSEST' ? `Δ${draftTargetDelta}` : strikeSel === 'POINTS_OFFSET' ? `STRIKE ${draftStrikePrice}` : strikeSel} ${draftOptionType}`,
       action: draftAction,
       optionType: isFut ? 'FUT' : draftOptionType,
       expiryType: draftExpiry,
       strikeSelection: strikeSel,
       targetPremium: strikeSel === 'PREMIUM_CLOSEST' ? draftTargetPremium : undefined,
       targetDelta: strikeSel === 'DELTA_CLOSEST' ? draftTargetDelta : undefined,
+      strikePrice: strikeSel === 'POINTS_OFFSET' ? draftStrikePrice : undefined,
       lots: cleanLots,
       lotSize,
       quantity: cleanLots * lotSize,
@@ -733,18 +745,37 @@ export const AlgoBacktestParameterWindow: React.FC<AlgoBacktestParameterWindowPr
                     id="leg-builder-criteria"
                     disabled={draftSegmentType === 'FUTURES'}
                     value={draftCriteria}
-                    onChange={(e) => setDraftCriteria(e.target.value as any)}
+                    onChange={(e) => { setDraftCriteria(e.target.value as any); setDraftError(''); }}
                     className="w-full bg-[#0F172A] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white disabled:opacity-40 focus:outline-none focus:border-indigo-500"
                   >
                     <option value="STRIKE_TYPE">Strike Type</option>
                     <option value="PREMIUM_CLOSEST">Closest Premium</option>
                     <option value="DELTA_CLOSEST">Closest Delta</option>
-                    <option value="POINTS_OFFSET">Points Offset</option>
+                    <option value="POINTS_OFFSET">Exact Strike</option>
                   </select>
                 </div>
 
                 <div>
-                  {draftCriteria === 'PREMIUM_CLOSEST' ? (
+                  {draftCriteria === 'POINTS_OFFSET' ? (
+                    <>
+                      <label
+                        htmlFor="leg-builder-strike-price"
+                        className="block text-[11px] font-semibold text-slate-400 mb-1"
+                      >
+                        Exact Strike Price
+                      </label>
+                      <input
+                        id="leg-builder-strike-price"
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={draftStrikePrice || ''}
+                        onChange={(e) => setDraftStrikePrice(Number(e.target.value) || 0)}
+                        aria-invalid={Boolean(draftError)}
+                        className="w-full bg-[#0F172A] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-indigo-500 tabular-nums"
+                      />
+                    </>
+                  ) : draftCriteria === 'PREMIUM_CLOSEST' ? (
                     <>
                       <label
                         htmlFor="leg-builder-premium"
@@ -773,10 +804,10 @@ export const AlgoBacktestParameterWindow: React.FC<AlgoBacktestParameterWindowPr
                         id="leg-builder-delta"
                         type="number"
                         step="0.05"
-                        min={0.05}
-                        max={0.95}
+                        min={-1}
+                        max={1}
                         value={draftTargetDelta}
-                        onChange={(e) => setDraftTargetDelta(Number(e.target.value) || 0.25)}
+                        onChange={(e) => setDraftTargetDelta(e.target.value === '' ? 0 : Number(e.target.value))}
                         className="w-full bg-[#0F172A] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-indigo-500 tabular-nums"
                       />
                     </>
@@ -818,6 +849,7 @@ export const AlgoBacktestParameterWindow: React.FC<AlgoBacktestParameterWindowPr
                   </button>
                 </div>
               </div>
+              {draftError && <p role="alert" className="mt-2 text-xs text-rose-300">{draftError}</p>}
 
               {/* Active Legs Table (Editable Rows Populated from Prompt or Leg Builder) */}
               {legs.length > 0 && (
@@ -905,6 +937,27 @@ export const AlgoBacktestParameterWindow: React.FC<AlgoBacktestParameterWindowPr
                                   className="w-16 bg-[#0F172A] border border-slate-700 rounded px-2 py-1 text-xs text-white"
                                 />
                               </div>
+                            ) : leg.strikeSelection === 'DELTA_CLOSEST' ? (
+                              <input
+                                aria-label={`Target delta for ${leg.id}`}
+                                type="number"
+                                min={-1}
+                                max={1}
+                                step={0.05}
+                                value={leg.targetDelta ?? (leg.optionType === 'PE' ? -0.25 : 0.25)}
+                                onChange={(e) => handleUpdateLeg(leg.id, { targetDelta: Number(e.target.value) || 0 })}
+                                className="w-16 bg-[#0F172A] border border-slate-700 rounded px-2 py-1 text-xs text-white"
+                              />
+                            ) : leg.strikeSelection === 'POINTS_OFFSET' ? (
+                              <input
+                                aria-label={`Exact strike for ${leg.id}`}
+                                type="number"
+                                min={1}
+                                step={1}
+                                value={leg.strikePrice ?? ''}
+                                onChange={(e) => handleUpdateLeg(leg.id, { strikePrice: Number(e.target.value) || 0 })}
+                                className="w-20 bg-[#0F172A] border border-slate-700 rounded px-2 py-1 text-xs text-white"
+                              />
                             ) : (
                               <select
                                 aria-label={`Strike offset for ${leg.id}`}
@@ -919,9 +972,17 @@ export const AlgoBacktestParameterWindow: React.FC<AlgoBacktestParameterWindowPr
                                 <option value="ATM">ATM</option>
                                 <option value="ITM_1">ITM 1</option>
                                 <option value="ITM_2">ITM 2</option>
+                                <option value="ITM_3">ITM 3</option>
+                                <option value="ITM_4">ITM 4</option>
+                                <option value="ITM_5">ITM 5</option>
                                 <option value="OTM_1">OTM 1</option>
                                 <option value="OTM_2">OTM 2</option>
+                                <option value="OTM_3">OTM 3</option>
+                                <option value="OTM_4">OTM 4</option>
+                                <option value="OTM_5">OTM 5</option>
                                 <option value="PREMIUM_CLOSEST">Closest ₹</option>
+                                <option value="DELTA_CLOSEST">Closest Delta</option>
+                                <option value="POINTS_OFFSET">Exact Strike</option>
                               </select>
                             )}
                           </td>
@@ -1580,6 +1641,12 @@ export const AlgoBacktestParameterWindow: React.FC<AlgoBacktestParameterWindowPr
 
             <div className="flex flex-wrap items-end gap-3">
               <div>
+                <label htmlFor="backtest-interval" className="block text-[11px] font-semibold text-slate-400 mb-1">Backtest timeframe</label>
+                <select id="backtest-interval" value={backtestInterval} onChange={e=>onBacktestIntervalChange(e.target.value)} className="bg-[#0F172A] border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-indigo-500">
+                  {['1m','2m','3m','5m','10m','15m','20m','30m','45m','60m','90m','120m','240m','1d','1w'].map(interval=><option key={interval} value={interval}>{interval}</option>)}
+                </select>
+              </div>
+              <div>
                 <label
                   htmlFor="backtest-start-date"
                   className="block text-[11px] font-semibold text-slate-400 mb-1"
@@ -1623,7 +1690,7 @@ export const AlgoBacktestParameterWindow: React.FC<AlgoBacktestParameterWindowPr
               <span>
                 {activeFileMeta
                   ? `Persistent Disk Cache (${activeFileMeta.fileName}): ${activeFileMeta.earliestBarTime} → ${activeFileMeta.latestBarTime} (${activeFileMeta.totalStoredBars} stored bars)`
-                  : `Selected Window: ${params.startDate} → ${params.endDate} · Ready to evaluate ${symbol} on one-minute market data`}
+                  : `Selected Window: ${params.startDate} → ${params.endDate} · ${backtestInterval} bars will be built from one-minute SQLite candles`}
               </span>
               {candleCount > 0 && (
                 <span className="text-emerald-300">· {candleCount} bars evaluated</span>

@@ -16,7 +16,7 @@ interface NseMarginCalculatorViewProps {
   symbol: string;
   initialLegs?: OptionStrategyLeg[];
   onApplyToBuilder?: (legs: OptionStrategyLeg[]) => void;
-  onDeployToLive?: (legs: OptionStrategyLeg[]) => void;
+  onSaveStrategy?: (legs: OptionStrategyLeg[]) => void;
 }
 
 import { getOfficialNseLotSize } from '../core/calculations';
@@ -26,7 +26,7 @@ export const NseMarginCalculatorView: React.FC<NseMarginCalculatorViewProps> = (
   symbol = 'NIFTY',
   initialLegs,
   onApplyToBuilder,
-  onDeployToLive
+  onSaveStrategy
 }) => {
   const strikeInterval = symbol === 'BANKNIFTY' ? 100 : 50;
   const atmStrike = Math.round(currentSpot / strikeInterval) * strikeInterval;
@@ -719,13 +719,13 @@ export const NseMarginCalculatorView: React.FC<NseMarginCalculatorViewProps> = (
             </button>
           )}
 
-          {onDeployToLive && (
+          {onSaveStrategy && (
             <button
-              onClick={() => onDeployToLive(legs)}
+              onClick={() => onSaveStrategy(legs)}
               className="flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg transition-colors shadow-sm"
             >
               <Sparkles className="w-3.5 h-3.5 text-sky-300" />
-              <span>Deploy with Verified Margin</span>
+              <span>Save as Strategy</span>
             </button>
           )}
         </div>

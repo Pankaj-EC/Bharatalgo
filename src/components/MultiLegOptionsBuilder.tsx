@@ -17,7 +17,7 @@ interface MultiLegOptionsBuilderProps {
     range: string,
     simulationMode: 'instant' | 'tick'
   ) => void;
-  onDeployToLive?: (legs: OptionStrategyLeg[]) => void;
+  onSaveStrategy?: (legs: OptionStrategyLeg[]) => void;
   onOpenMarginCalculator?: () => void;
 }
 
@@ -42,7 +42,7 @@ export const MultiLegOptionsBuilder: React.FC<MultiLegOptionsBuilderProps> = ({
   lotSize: propLotSize,
   symbol = 'NIFTY',
   onRunBacktest,
-  onDeployToLive,
+  onSaveStrategy,
   onOpenMarginCalculator
 }) => {
   const lotSize = propLotSize || getOfficialNseLotSize(symbol, 'FNO');
@@ -715,13 +715,13 @@ export const MultiLegOptionsBuilder: React.FC<MultiLegOptionsBuilderProps> = ({
               <Play className="w-4 h-4 fill-white" />
               {simulationMode === 'tick' ? `Launch ${selectedTimeframe} Tick Simulation` : `Run ${selectedTimeframe} Backtest & Heatmap`}
             </button>
-            {onDeployToLive && (
+            {onSaveStrategy && (
               <button
-                onClick={() => onDeployToLive(legs)}
+                onClick={() => onSaveStrategy(legs)}
                 className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-xs font-medium rounded-lg border border-neutral-700 transition-colors"
               >
                 <Sparkles className="w-3.5 h-3.5 text-sky-400" />
-                Dispatch to Kotak Neo / Paper
+                Save as Strategy
               </button>
             )}
           </div>

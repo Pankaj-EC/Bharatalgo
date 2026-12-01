@@ -17,7 +17,7 @@ import {
   UserBrokerConnection,
   UserProfile,
 } from '../types/trading';
-import { getOfficialNseLotSize } from './calculations';
+import { getOfficialNseLotSize, STRIKE_STEPS } from './calculations';
 import { calculateNseSpanMargin } from './nseSpanMarginCalculator';
 import type { OptionStrategyLeg, StrikeOffset } from './optionsAdjustmentEngine';
 
@@ -125,9 +125,11 @@ export function buildSequencedOrderPlan(
     return orderedLegs.map((leg, i) => ({
       sequenceNumber: i + 1,
       action: leg.action,
-      label:
-        leg.name ||
-        `${strategy.symbol} ${leg.strikeSelection === 'PREMIUM_CLOSEST' ? `₹${leg.targetPremium || 25}` : leg.strikeSelection} ${leg.optionType}`,
+      label: leg.strikeSelection === 'POINTS_OFFSET'
+        ? `${leg.name || `${strategy.symbol} ${leg.optionType}`} · strike ${leg.strikePrice || 'unset'}`
+        : leg.strikeSelection === 'DELTA_CLOSEST'
+        ? `${leg.name || `${strategy.symbol} ${leg.optionType}`} · delta ${leg.targetDelta ?? (leg.optionType === 'PE' ? -0.25 : 0.25)}`
+        : leg.name || `${strategy.symbol} ${leg.strikeSelection === 'PREMIUM_CLOSEST' ? `₹${leg.targetPremium || 25}` : leg.strikeSelection} ${leg.optionType}`,
       optionType: leg.optionType,
       lots: leg.lots || 1,
       quantity: leg.quantity || (leg.lots || 1) * (leg.lotSize || lotSize),
@@ -204,6 +206,17 @@ export function estimateStrategyRequiredMargin(
         : l.strikeSelection === 'ITM_4' ? 'ITM4'
         : l.strikeSelection === 'ITM_5' ? 'ITM5'
         : 'ATM';
+      const strikeInterval = STRIKE_STEPS[strategy.symbol.toUpperCase()] || 50;
+      const offsetMatch = /^(ITM|OTM)_(\d+)$/.exec(l.strikeSelection);
+      const directionalOffset = offsetMatch
+        ? (offsetMatch[1] === 'ITM' ? -1 : 1) * Number(offsetMatch[2]) * (l.optionType === 'PE' ? -1 : 1)
+        : 0;
+      const estimatedStrike = l.strikeSelection === 'POINTS_OFFSET'
+        ? l.strikePrice
+        : Math.floor(safeSpot / strikeInterval + 0.5) * strikeInterval + directionalOffset * strikeInterval;
+      if (!Number.isFinite(estimatedStrike) || (estimatedStrike || 0) <= 0) {
+        throw new Error(`Leg ${l.id} has no valid strike for margin estimation.`);
+      }
       return {
         id: l.id || `leg-${idx}`,
         name: l.name || `${l.action} ${l.optionType}`,
@@ -214,7 +227,7 @@ export function estimateStrategyRequiredMargin(
         targetPremium: l.targetPremium || 25,
         lots,
         lotSize: l.lotSize || lotSize,
-        strikePrice: safeSpot,
+        strikePrice: estimatedStrike!,
         entryPrice: l.targetPremium || Math.max(25, safeSpot * 0.005),
       };
     });

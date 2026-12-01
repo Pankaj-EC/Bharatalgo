@@ -20,6 +20,10 @@ export interface UserTradingSettings {
   emailAlertsEnabled?: boolean;
   telegramAlertsEnabled?: boolean;
   defaultSlippagePercent: number;
+  /** Full quoted bid/ask spread assumed when no historical quote data exists. */
+  defaultBidAskSpreadPercent?: number;
+  /** Per-order brokerage used for modeled backtest/paper charges. */
+  defaultBrokeragePerOrder?: number;
   autoSquareOffTime?: string;
   requirePasswordOnKillSwitch?: boolean;
   tradeNotifications?: boolean;
@@ -125,6 +129,7 @@ export interface StrategyOptionLeg {
   strikeSelection: StrikeSelectionType;
   targetPremium?: number; // e.g. 25 for "Sell INR 25 options"
   targetDelta?: number;
+  strikePrice?: number; // exact strike used when strikeSelection is POINTS_OFFSET
   strikeOffset?: string;
   lots: number;
   lotSize: number;
@@ -135,6 +140,12 @@ export interface StrategyOptionLeg {
   takeProfitValue?: number;
   trailingSlEnabled?: boolean;
   trailingSlValue?: number;
+  /** Optional trigger/lock/step model used by the institutional leg builder. */
+  trailingSlType?: 'POINTS' | 'PERCENT';
+  trailingSlTrigger?: number;
+  trailingSlLockAt?: number;
+  trailingSlStepGain?: number;
+  trailingSlStepTrail?: number;
   reEntryMode?: 'ASAP' | 'RE_COST' | 'RE_EXECUTE' | 'NONE';
   maxReEntries?: number; // e.g. 99 for continuous repeating
 }
@@ -228,7 +239,7 @@ export interface Strategy {
   description: string;
   segment: MarketSegment;
   symbol: string; // 'NIFTY', 'BANKNIFTY', 'RELIANCE', etc.
-  timeframe: '1m' | '5m' | '15m' | '1h' | '1D';
+  timeframe: '1m' | '5m' | '15m' | '1h' | '1D' | `${number}m` | '30m' | '4h' | '1w';
   productType: ProductType;
   strategyType?: StrategyType;
   promptOriginal?: string;
@@ -249,6 +260,10 @@ export interface Strategy {
   indicators: IndicatorConfig[];
   entryRules: RuleCondition[];
   exitRules: RuleCondition[];
+  /** Defaults to OR for strategies saved before rule-combination controls existed. */
+  entryRuleLogic?: 'AND' | 'OR';
+  /** Defaults to OR so any configured exit condition can close an open position. */
+  exitRuleLogic?: 'AND' | 'OR';
   stopLossPercent: number; // e.g. 0.8% or points
   targetPercent: number;   // e.g. 1.6% or points
   trailingStopLossPercent?: number;
@@ -264,6 +279,27 @@ export interface Strategy {
 }
 
 export type BotStatus = 'active' | 'paused' | 'stopped';
+
+/** A paper option leg is tied to one exact current contract and quote stream. */
+export interface PaperOptionPosition {
+  legId: string;
+  action: 'BUY' | 'SELL';
+  optionType: 'CE' | 'PE';
+  expiryFlag: 'W' | 'M';
+  securityId: string;
+  exchangeSegment: string;
+  tradingSymbol: string;
+  expiryDate: string;
+  strike: number;
+  quantity: number;
+  entryPrice: number;
+  currentPrice: number;
+  stopLoss: number;
+  target: number;
+  bestPrice?: number;
+  entryTime: string;
+  quoteUpdatedAt: string;
+}
 
 export interface PaperBot {
   id: string;
@@ -283,6 +319,20 @@ export interface PaperBot {
   killedAt?: string;
   allocatedCapital: number;
   requiredMargin?: number;
+  /** Realized net P&L accumulated by the persistent paper execution engine. */
+  realizedPnl?: number;
+  /** Highest net open P&L in the current paper position, used by lock/trailing risk. */
+  openPnlPeak?: number;
+  /** Timestamp of the last server-owned paper execution update. */
+  runtimeUpdatedAt?: number;
+  /** Timestamp of the latest completed strategy candle processed by the server. */
+  lastProcessedCandleAt?: number;
+  /** Timestamp of the last user-initiated pause, resume, or stop command. */
+  controlUpdatedAt?: number;
+  reentriesAfterSl?: number;
+  reentriesAfterTarget?: number;
+  adjustmentReentries?: number;
+  pendingAdjustmentReentry?: boolean;
   currentPnl: number;
   currentPnlPercent: number;
   tradesCount: number;
@@ -295,7 +345,10 @@ export interface PaperBot {
     stopLoss: number;
     target: number;
     entryTime: string;
+    bestPrice?: number;
   };
+  /** Exact contract legs for an open multi-leg F&O paper position. */
+  activeOptionPositions?: PaperOptionPosition[];
   createdAt: string;
 }
 
@@ -313,9 +366,37 @@ export interface ExecutedTrade {
   grossPnl: number;
   brokerageAndTaxes: number;
   netPnl: number;
+  chargeBreakdown?: {
+    brokerage: number;
+    stt: number;
+    exchangeTurnoverCharges: number;
+    gst: number;
+    sebiCharges: number;
+    stampDuty: number;
+    totalCharges: number;
+    scheduleId?: string;
+    usesEstimatedLegacyExchangeRates?: boolean;
+  };
   entryTime: string;
   exitTime: string;
   status: 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF';
+  optionLegs?: Array<{
+    legId: string;
+    contract: string;
+    exitContract?: string;
+    action: 'BUY' | 'SELL';
+    quantity: number;
+    optionType?: 'CE' | 'PE' | 'FUT';
+    strike?: number;
+    expiryDate?: string;
+    entryReferencePrice?: number;
+    exitReferencePrice?: number;
+    entryPrice: number;
+    exitPrice: number;
+    grossPnl: number;
+    charges: number;
+    chargeBreakdown?: ExecutedTrade['chargeBreakdown'];
+  }>;
 }
 
 export interface BacktestMetrics {
@@ -330,6 +411,20 @@ export interface BacktestMetrics {
   maxDrawdown: number;
   maxDrawdownPercent: number;
   averageTradePnl: number;
+  grossPnl?: number;
+  totalCharges?: number;
+  averageWinningTrade?: number;
+  averageLosingTrade?: number;
+  largestWin?: number;
+  largestLoss?: number;
+  expectancy?: number;
+  rewardRiskRatio?: number;
+  maxConsecutiveWins?: number;
+  maxConsecutiveLosses?: number;
+  averageTradeDurationMinutes?: number;
+  dailyPerformance?: Array<{ period: string; netPnl: number; equity: number }>;
+  monthlyPerformance?: Array<{ period: string; netPnl: number }>;
+  yearlyPerformance?: Array<{ period: string; netPnl: number }>;
   marginRejectionsCount?: number;
   slJumpsTriggered?: number;
   slJumpsWaited?: number;
@@ -369,6 +464,7 @@ export interface Candle {
   volume: number;
   /** Provider contract label that produced this candle, when applicable. */
   contractSymbol?: string;
+  expiryDate?: string;
   strike?: number;
   underlyingSpot?: number;
   iv?: number;

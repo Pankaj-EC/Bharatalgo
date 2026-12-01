@@ -47,6 +47,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     currentUser,
     activeSegment,
     isLiveFeedActive,
+    marketSessionOpen,
     liveFeedError,
     paperBots,
     tradeHistory,
@@ -118,7 +119,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   // Metrics
   const totalUnrealizedPnl = filteredBots.reduce(
-    (acc, b) => (b.status === 'active' ? acc + b.currentPnl : acc),
+    (acc, b) => (b.status === 'active' ? acc + b.currentPnl - (b.realizedPnl || 0) : acc),
     0
   );
   const totalRealizedPnl = filteredTrades.reduce((acc, t) => acc + t.netPnl, 0);
@@ -144,7 +145,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
     const sym = getBotSymbol(bot);
     const lotSize = getOfficialNseLotSize(sym, bot.segment);
-    const rawQty = bot.activePosition?.quantity || (bot.segment === 'FNO' ? lotSize * 2 : 100);
+    const rawQty = bot.activePosition?.quantity || (bot.activeOptionPositions?.reduce((sum, leg) => sum + leg.quantity, 0) || 0) || (bot.segment === 'FNO' ? lotSize * 2 : 100);
     setEditQuantity(rawQty);
     setEditLots(Math.max(1, Math.round(rawQty / lotSize)));
   };
@@ -168,8 +169,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const handleConfirmDelete = () => {
     if (!deleteConfirmBot) return;
-    deleteBot(deleteConfirmBot.id);
-    handleActionToast(`Deleted deployed virtual strategy ${deleteConfirmBot.strategyName}`);
+    const deleted = deleteBot(deleteConfirmBot.id);
+    handleActionToast(deleted
+      ? `Deleted deployed virtual strategy ${deleteConfirmBot.strategyName}`
+      : 'The strategy was not deleted because an open paper position has no fresh verified quote for square-off.');
     setDeleteConfirmBot(null);
   };
 
@@ -483,7 +486,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </span>
         </div>
 
-        {!isLiveFeedActive && <div role="status" className="border-t border-rose-900/70 bg-rose-950/30 px-5 py-2 text-xs text-rose-200">Live market quotes are unavailable. Live P&amp;L updates are paused.{liveFeedError ? ` ${liveFeedError}` : ''}</div>}
+        {!isLiveFeedActive && <div role="status" className={`border-t px-5 py-2 text-xs ${marketSessionOpen === false ? 'border-amber-900/70 bg-amber-950/30 text-amber-200' : 'border-rose-900/70 bg-rose-950/30 text-rose-200'}`}>
+          {marketSessionOpen === false
+            ? 'The market is closed. Showing Dhan’s last returned prices; live P&L updates resume during market hours.'
+            : `Live market quotes are unavailable. Live P&amp;L updates are paused.${liveFeedError ? ` ${liveFeedError}` : ''}`}
+        </div>}
 
         {filteredBots.length === 0 ? (
           <div className="p-8 text-center">
@@ -531,6 +538,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   const isPnlPositive = bot.currentPnl >= 0;
                   const isStopped = bot.status === 'stopped';
                   const isPaused = bot.status === 'paused';
+                  const optionPositions = bot.activeOptionPositions || [];
+                  const hasOpenPosition = Boolean(bot.activePosition || optionPositions.length);
+                  const pauseReason = isPaused
+                    ? [...(bot.orderSequenceLog || [])].reverse().find((line) => line.startsWith('PAUSED ·'))
+                    : undefined;
 
                   return (
                     <tr
@@ -560,6 +572,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         <div className="text-[11px] font-mono text-slate-400">
                           {bot.contractDisplay}
                         </div>
+                        {pauseReason && <div role="status" className="mt-1 max-w-[28rem] whitespace-normal break-words text-[10px] leading-4 text-amber-300">
+                          {pauseReason.replace(/^PAUSED\s*·\s*/, '')}
+                        </div>}
                       </td>
 
                       <td className="py-3 px-4 font-sans">
@@ -575,7 +590,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       </td>
 
                       <td className="py-3 px-4 font-mono text-[11px] text-slate-300 whitespace-nowrap">
-                        {bot.activePosition?.entryTime || (bot.createdAt ? formatToIST(bot.createdAt) : '-')}
+                        {bot.activePosition?.entryTime || optionPositions[0]?.entryTime || (bot.createdAt ? formatToIST(bot.createdAt) : '-')}
                       </td>
 
                       <td className="py-3 px-4 tabular-nums text-slate-300">
@@ -584,6 +599,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             {bot.activePosition.quantity}{' '}
                             {bot.segment === 'FNO' ? 'qty (lots)' : 'shares'}
                           </span>
+                        ) : optionPositions.length ? (
+                          <div className="space-y-1">
+                            <div>{optionPositions.length} option leg{optionPositions.length === 1 ? '' : 's'}</div>
+                            {optionPositions.map((position) => (
+                              <div key={position.legId} className="text-[10px] text-slate-400">
+                                {position.action} {position.tradingSymbol} · {position.quantity}
+                              </div>
+                            ))}
+                          </div>
                         ) : (
                           <span className="text-slate-500 font-sans italic">
                             No open position
@@ -597,6 +621,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             amount={bot.activePosition.entryPrice}
                             iconClassName="w-2.5 h-2.5 inline -mt-0.5 mr-0.5"
                           />
+                        ) : optionPositions.length ? (
+                          <div className="space-y-1 text-[10px]">
+                            {optionPositions.map((position) => <div key={position.legId}>{position.tradingSymbol}: <Rupee amount={position.entryPrice} /></div>)}
+                          </div>
                         ) : (
                           '-'
                         )}
@@ -608,6 +636,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             amount={bot.activePosition.currentPrice}
                             iconClassName="w-2.5 h-2.5 inline -mt-0.5 mr-0.5"
                           />
+                        ) : optionPositions.length ? (
+                          <div className="space-y-1 text-[10px]">
+                            {optionPositions.map((position) => <div key={position.legId}>{position.tradingSymbol}: <Rupee amount={position.currentPrice} /></div>)}
+                          </div>
                         ) : (
                           '-'
                         )}
@@ -624,6 +656,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                               TP: <Rupee amount={bot.activePosition.target} iconClassName="w-2 h-2 inline -mt-0.5" />
                             </span>
                           </div>
+                        ) : optionPositions.length ? (
+                          <div className="space-y-1 text-[10px]">
+                            {optionPositions.map((position) => (
+                              <div key={position.legId}>
+                                <span className="text-rose-400">SL {position.stopLoss > 0 ? <Rupee amount={position.stopLoss} /> : 'off'}</span>
+                                <span className="mx-1 text-slate-600">/</span>
+                                <span className="text-emerald-400">TP {position.target > 0 ? <Rupee amount={position.target} /> : 'off'}</span>
+                              </div>
+                            ))}
+                          </div>
                         ) : (
                           '-'
                         )}
@@ -634,7 +676,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           isPnlPositive ? 'text-emerald-400' : 'text-rose-400'
                         }`}
                       >
-                        {bot.activePosition ? (
+                        {hasOpenPosition ? (
                           <div>
                             <Rupee
                               amount={bot.currentPnl}
@@ -683,13 +725,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             </button>
                           )}
 
-                          {bot.status === 'active' && bot.activePosition && (
+                          {bot.status === 'active' && hasOpenPosition && (
                             <button
                               type="button"
                               onClick={() => {
-                                squareOffBot(bot.id);
+                                const squaredOff = squareOffBot(bot.id);
                                 handleActionToast(
-                                  `Squared off position for ${bot.contractDisplay}`
+                                  squaredOff ? `Squared off position for ${bot.contractDisplay}` : bot.segment === 'FNO' && bot.activePosition && !optionPositions.length
+                                    ? 'Legacy F&O position remains open because it has no verified option contract.'
+                                    : 'Position remains open because its verified quote is stale or unavailable.'
                                 );
                               }}
                               className="px-2 py-1 text-[11px] font-medium text-rose-300 bg-rose-950/60 hover:bg-rose-900 border border-rose-800/60 rounded transition-colors"
@@ -1089,10 +1133,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </div>
               )}
 
+              {editingBot.activeOptionPositions?.length ? (
+                <div className="space-y-2 pt-2 border-t border-slate-800">
+                  <div className="text-xs font-semibold text-slate-200">Open option basket</div>
+                  <p className="text-[11px] text-slate-400">Contract quantities and per-leg stop/target levels are shown from the saved strategy and cannot be edited through the equity position controls.</p>
+                  {editingBot.activeOptionPositions.map((position) => (
+                    <div key={position.legId} className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-lg bg-slate-900/60 border border-slate-800 p-2 text-[10px] font-mono">
+                      <span className="text-slate-200">{position.action} {position.tradingSymbol} · Qty {position.quantity}</span>
+                      <span className="text-rose-300">SL {position.stopLoss > 0 ? `₹${position.stopLoss.toFixed(2)}` : 'off'}</span>
+                      <span className="text-emerald-300">Target {position.target > 0 ? `₹${position.target.toFixed(2)}` : 'off'}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
               <div className="p-3 bg-slate-900/60 border border-slate-800 rounded-lg text-[11px] text-slate-400">
                 <span>Entry Timestamp (IST): </span>
                 <strong className="text-slate-200 font-mono">
-                  {editingBot.activePosition?.entryTime || (editingBot.createdAt ? formatToIST(editingBot.createdAt) : '-')}
+                  {editingBot.activePosition?.entryTime || editingBot.activeOptionPositions?.[0]?.entryTime || (editingBot.createdAt ? formatToIST(editingBot.createdAt) : '-')}
                 </strong>
               </div>
             </div>
@@ -1128,9 +1186,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <p className="text-xs text-slate-300 leading-relaxed mb-4">
               Are you sure you want to delete <strong>{deleteConfirmBot.strategyName}</strong> ({deleteConfirmBot.contractDisplay})?
             </p>
-            {deleteConfirmBot.activePosition && (
+            {(deleteConfirmBot.activePosition || deleteConfirmBot.activeOptionPositions?.length) && (
               <div className="p-3 bg-rose-950/30 border border-rose-800/40 rounded-lg text-xs text-rose-300 mb-4">
-                <strong>Notice:</strong> This bot has an active open position ({deleteConfirmBot.activePosition.quantity} qty). It will be automatically squared off at current market price and logged in your paper trading ledger.
+                <strong>Notice:</strong> This bot has an active open position. It will be virtually squared off at its last fresh verified market price and logged in your paper trading ledger. If that quote is stale, deletion will be refused.
               </div>
             )}
             <div className="flex items-center justify-end gap-3">

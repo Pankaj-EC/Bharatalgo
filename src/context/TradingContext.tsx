@@ -30,7 +30,8 @@ import {
   DataBrokerProvider,
 } from '../core/calculations';
 import { getExpectedBarsForRange } from '../core/marketDataRanges';
-import { executeHistoricalBacktest, generateSimulationTimeline, SimulationResult } from '../core/backtestEngine';
+import { executeHistoricalBacktest, SimulationResult } from '../core/backtestEngine';
+import { runSimulationInWorker } from '../core/backtestWorkerClient';
 import {
   FyersSessionHealth,
   FyersValidityEvaluation,
@@ -38,12 +39,11 @@ import {
   shouldTriggerFyersReloginPrompt,
 } from '../core/fyersTokenGuard';
 import {
-  buildSequencedOrderPlan,
   estimateStrategyRequiredMargin,
-  orderLegsBuyFirst,
-  validateLiveDeployEligibility,
   validateTradeMargin,
 } from '../core/executionGuards';
+import { validateStrategyConditions } from '../core/strategySignalEngine';
+import { squareOffPaperOptionPositionsAtLastMark, validatePaperStrategyData } from '../core/paperTradingEngine';
 
 const DEFAULT_USER_SETTINGS: UserTradingSettings = {
   squareOffOnSlJump: true,
@@ -53,6 +53,8 @@ const DEFAULT_USER_SETTINGS: UserTradingSettings = {
   emailAlertsEnabled: true,
   telegramAlertsEnabled: false,
   defaultSlippagePercent: 0.05,
+  defaultBidAskSpreadPercent: 0,
+  defaultBrokeragePerOrder: 20,
   autoSquareOffTime: '15:15',
   requirePasswordOnKillSwitch: true,
   tradeNotifications: true,
@@ -128,6 +130,7 @@ export interface HistoricalFetchResponse {
   maxAllowed: string;
   range: string;
   error?: string;
+  sqlCache?: { status: string; database?: string; candles?: number; coverageMarker?: string; error?: string };
   meta?: {
     fileName: string;
     symbol: string;
@@ -177,6 +180,7 @@ interface TradingContextType {
   refreshBrokerStatuses: () => Promise<void>;
   dataSourceMode: 'live' | 'simulated';
   liveFeedError: string | null;
+  marketSessionOpen: boolean | null;
   setDataSourceMode: (mode: 'live' | 'simulated') => void;
   isLiveFeedActive: boolean;
   liveFeedLatency: number;
@@ -191,7 +195,9 @@ interface TradingContextType {
     forceAppend?: boolean,
     overrideBroker?: DataBrokerProvider,
     requireFreshFyers?: boolean,
-    exactDateRange?: { from: string; to: string }
+    exactDateRange?: { from: string; to: string },
+    signal?: AbortSignal,
+    canonicalOneMinuteBacktest?: boolean
   ) => Promise<HistoricalFetchResponse>;
 
   // Risk Governance, Kill Switch, Profile, Settings, & Broker Execution
@@ -230,12 +236,11 @@ interface TradingContextType {
   deployBot: (strategyId: string, capitalINR?: number) => { success: boolean; message: string };
   pauseBot: (botId: string) => void;
   resumeBot: (botId: string) => void;
-  squareOffBot: (botId: string) => void;
-  deleteBot: (botId: string) => void;
+  squareOffBot: (botId: string, exit?: { price?: number; status?: 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF' }) => boolean;
+  deleteBot: (botId: string) => boolean;
   updateBot: (botId: string, updates: Partial<PaperBot>) => void;
   deleteStrategy: (strategyId: string) => void;
   updateStrategy: (strategy: Strategy) => void;
-  killAllBots: () => void;
   publishSuggestion: (suggestion: AISuggestion) => void;
   runBacktest: (strategy: Strategy, periodMonths?: number, customCandles?: Candle[]) => BacktestMetrics;
   runTickSimulation: (
@@ -243,8 +248,11 @@ interface TradingContextType {
     periodMonths?: number,
     customCandles?: Candle[],
     dateFilter?: { startDate?: string; endDate?: string },
-    optionCandlesByLeg?: Record<string, Candle[]>
-  ) => SimulationResult;
+    optionCandlesByLeg?: Record<string, Candle[]>,
+    initialCapital?: number,
+    includeTicks?: boolean,
+    signal?: AbortSignal
+  ) => Promise<SimulationResult>;
   selectedInstrument: MarketInstrument;
   setSelectedInstrument: (inst: MarketInstrument) => void;
 }
@@ -269,10 +277,13 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [selectedInstrument, setSelectedInstrument] = useState<MarketInstrument>(UNPRICED_INSTRUMENTS[0]);
 
   const [strategies, setStrategies] = useState<Strategy[]>(() => readWorkspaceValue('user-trader-1', 'strategies', INITIAL_STRATEGIES));
+  const [workspaceStateReadyUserId, setWorkspaceStateReadyUserId] = useState<string | null>(null);
 
   const [paperBots, setPaperBots] = useState<PaperBot[]>(() => readWorkspaceValue('user-trader-1', 'bots', []));
 
   const [tradeHistory, setTradeHistory] = useState<ExecutedTrade[]>(() => readWorkspaceValue('user-trader-1', 'trades', []));
+  const [paperStateReadyUserId, setPaperStateReadyUserId] = useState<string | null>(null);
+  const paperServerUpdatedAtRef = useRef(0);
 
   const [aiSuggestions, setAiSuggestions] = useState<AISuggestion[]>(() => {
     return readWorkspaceValue('user-trader-1', 'suggestions', INITIAL_SUGGESTIONS);
@@ -298,10 +309,12 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [isCheckingFyersSession, setIsCheckingFyersSession] = useState<boolean>(false);
   const [dataSourceMode, setDataSourceMode] = useState<'live' | 'simulated'>('live');
   const [liveFeedError, setLiveFeedError] = useState<string | null>(null);
+  const [marketSessionOpen, setMarketSessionOpen] = useState<boolean | null>(null);
   const [isLiveFeedActive, setIsLiveFeedActive] = useState<boolean>(false);
   const [liveFeedLatency, setLiveFeedLatency] = useState<number>(0);
   const [isDataManagerOpen, setIsDataManagerOpen] = useState<boolean>(false);
   const hasTriggeredAutoReloginRef = useRef<boolean>(false);
+  const paperSquareOffInProgressRef = useRef<Set<string>>(new Set());
 
   const loadWorkspace = (userId: string) => {
     setStrategies(readWorkspaceValue(userId, 'strategies', INITIAL_STRATEGIES));
@@ -309,6 +322,79 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setTradeHistory(readWorkspaceValue(userId, 'trades', []));
     setAiSuggestions(readWorkspaceValue(userId, 'suggestions', INITIAL_SUGGESTIONS));
     setAlgoEngineHalted(readWorkspaceValue(userId, 'engine-halted', false));
+  };
+
+  const restoreUserWorkspaceState = async (userId: string, fallbackSettings: UserTradingSettings): Promise<UserTradingSettings> => {
+    const localStrategies = readWorkspaceValue<Strategy[]>(userId, 'strategies', INITIAL_STRATEGIES);
+    const localSettings = { ...DEFAULT_USER_SETTINGS, ...readWorkspaceValue<Partial<UserTradingSettings>>(userId, 'settings', fallbackSettings) };
+    try {
+      const response = await fetch('/api/workspace/state', { credentials: 'same-origin' });
+      if (!response.ok) throw new Error('Workspace state request failed (HTTP ' + response.status + ').');
+      const payload = await response.json();
+      const serverState = payload?.state;
+      if (serverState && Array.isArray(serverState.strategies) && serverState.settings && typeof serverState.settings === 'object') {
+        setStrategies(serverState.strategies);
+        writeWorkspaceValue(userId, 'strategies', serverState.strategies);
+        writeWorkspaceValue(userId, 'settings', serverState.settings);
+        setWorkspaceStateReadyUserId(userId);
+        return { ...DEFAULT_USER_SETTINGS, ...serverState.settings };
+      }
+      setStrategies(localStrategies);
+      writeWorkspaceValue(userId, 'settings', localSettings);
+      const migration = await fetch('/api/workspace/state', {
+        method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ strategies: localStrategies, settings: localSettings }),
+      });
+      if (!migration.ok) console.warn('Existing browser workspace remains local because server migration was rejected.');
+      setWorkspaceStateReadyUserId(userId);
+      return localSettings;
+    } catch (error) {
+      setStrategies(localStrategies);
+      writeWorkspaceValue(userId, 'settings', localSettings);
+      setWorkspaceStateReadyUserId(userId);
+      console.warn('Persistent workspace state is unavailable; this session is using the user-scoped browser copy.', error);
+      return localSettings;
+    }
+  };
+
+  const restorePaperTradingState = async (userId: string) => {
+    const localBots = readWorkspaceValue<PaperBot[]>(userId, 'bots', []).filter((bot) => bot.userId === userId && bot.executionMode === 'PAPER');
+    const localTrades = readWorkspaceValue<ExecutedTrade[]>(userId, 'trades', []);
+    try {
+      const response = await fetch('/api/paper/state', { credentials: 'same-origin' });
+      if (!response.ok) throw new Error(`Paper state request failed (${response.status}).`);
+      const payload = await response.json();
+      const serverState = payload?.state;
+      if (serverState && Array.isArray(serverState.bots) && Array.isArray(serverState.tradeHistory)) {
+        const safeBots = serverState.bots.filter((bot: PaperBot) => bot.userId === userId && bot.executionMode === 'PAPER');
+        paperServerUpdatedAtRef.current = Number(serverState.updatedAt || 0);
+        setPaperBots(safeBots);
+        setTradeHistory(serverState.tradeHistory);
+        setAlgoEngineHalted(serverState.engineHalted === true);
+      } else {
+        setPaperBots(localBots);
+        setTradeHistory(localTrades);
+        setAlgoEngineHalted(false);
+        if (localBots.length || localTrades.length) {
+          const migration = await fetch('/api/paper/state', {
+            method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ bots: localBots, tradeHistory: localTrades }),
+          });
+          if (!migration.ok) console.warn('Existing browser paper history remains local because server migration was rejected.');
+          else {
+            const saved = await migration.json().catch(() => ({}));
+            paperServerUpdatedAtRef.current = Number(saved.updatedAt || 0);
+          }
+        }
+      }
+      setPaperStateReadyUserId(userId);
+    } catch (error) {
+      setPaperBots(localBots);
+      setTradeHistory(localTrades);
+      paperServerUpdatedAtRef.current = 0;
+      setPaperStateReadyUserId(userId);
+      console.warn('Persistent paper state is unavailable; this session is using the user-scoped browser copy.', error);
+    }
   };
 
   useEffect(() => {
@@ -319,14 +405,21 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (cancelled || !payload?.user) return;
         const authUser = payload.user;
         const account = profileFromAuthUser(authUser);
+        setPaperStateReadyUserId(null);
+        setWorkspaceStateReadyUserId(null);
+        setCurrentUserId(account.id);
         loadWorkspace(account.id);
+        const workspaceSettings = await restoreUserWorkspaceState(account.id, account.settings || DEFAULT_USER_SETTINGS);
+        const accountWithSettings = { ...account, settings: workspaceSettings };
+        await restorePaperTradingState(account.id);
+        if (cancelled) return;
         if (authUser.role === 'admin') {
           const response = await fetch('/api/admin/users', { credentials: 'same-origin' });
           const accounts = response.ok ? (await response.json()).users : [];
           const traderProfiles = accounts.map((user: any) => profileFromAuthUser(user));
-          setAllUsers([account, ...traderProfiles]);
+          setAllUsers([accountWithSettings, ...traderProfiles]);
         } else {
-          setAllUsers([account]);
+          setAllUsers([accountWithSettings]);
         }
         setCurrentUserId(account.id);
         setIsAuthenticated(true);
@@ -336,24 +429,107 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   useEffect(() => {
+    if (workspaceStateReadyUserId !== currentUserId && (isAuthenticated || currentUserId !== 'user-trader-1')) return;
     writeWorkspaceValue(currentUserId, 'strategies', strategies);
-  }, [currentUserId, strategies]);
+  }, [currentUserId, isAuthenticated, workspaceStateReadyUserId, strategies]);
 
   useEffect(() => {
+    if (paperStateReadyUserId !== currentUserId && (isAuthenticated || currentUserId !== 'user-trader-1')) return;
     writeWorkspaceValue(currentUserId, 'bots', paperBots);
-  }, [currentUserId, paperBots]);
+  }, [currentUserId, isAuthenticated, paperStateReadyUserId, paperBots]);
 
   useEffect(() => {
+    if (!isAuthenticated || paperStateReadyUserId !== currentUserId) return;
+    let cancelled = false;
+    let retryTimer: number | undefined;
+    const persist = async (attempt = 0): Promise<void> => {
+      if (cancelled) return;
+      try {
+        const response = await fetch('/api/paper/state', {
+        method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bots: paperBots, tradeHistory }),
+        });
+        if (response.ok) {
+          const payload = await response.json();
+          if (payload?.updatedAt) paperServerUpdatedAtRef.current = Number(payload.updatedAt);
+          return;
+        }
+        if (![429, 503].includes(response.status) || attempt >= 3) {
+          console.warn(`Paper state persistence failed (HTTP ${response.status}).`);
+          return;
+        }
+      } catch (error) {
+        if (attempt >= 3) {
+          console.warn('Paper state persistence is unavailable after retries.', error);
+          return;
+        }
+      }
+      if (!cancelled) retryTimer = window.setTimeout(() => { void persist(attempt + 1); }, Math.min(8000, 1000 * 2 ** attempt));
+    };
+    const timer = window.setTimeout(() => { void persist(); }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    };
+  }, [currentUserId, isAuthenticated, paperStateReadyUserId, paperBots, tradeHistory]);
+
+  useEffect(() => {
+    if (!isAuthenticated || paperStateReadyUserId !== currentUserId) return;
+    let cancelled = false;
+    const refresh = async () => {
+      try {
+        const response = await fetch('/api/paper/state', { credentials: 'same-origin' });
+        if (!response.ok) return;
+        const payload = await response.json();
+        const state = payload?.state;
+        if (cancelled || !state || !Array.isArray(state.bots) || !Array.isArray(state.tradeHistory)) return;
+        const updatedAt = Number(state.updatedAt || 0);
+        if (updatedAt <= paperServerUpdatedAtRef.current) return;
+        paperServerUpdatedAtRef.current = updatedAt;
+        setPaperBots(state.bots.filter((bot: PaperBot) => bot.userId === currentUserId && bot.executionMode === 'PAPER'));
+        setTradeHistory(state.tradeHistory);
+        setAlgoEngineHalted(state.engineHalted === true);
+      } catch { /* the server state is retried on the next poll */ }
+    };
+    const timer = window.setInterval(() => void refresh(), 3000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [currentUserId, isAuthenticated, paperStateReadyUserId]);
+
+  useEffect(() => {
+    if (workspaceStateReadyUserId !== currentUserId && (isAuthenticated || currentUserId !== 'user-trader-1')) return;
+    const settings = allUsers.find((user) => user.id === currentUserId)?.settings || DEFAULT_USER_SETTINGS;
+    writeWorkspaceValue(currentUserId, 'settings', settings);
+  }, [currentUserId, isAuthenticated, workspaceStateReadyUserId, allUsers]);
+
+  useEffect(() => {
+    if (!isAuthenticated || workspaceStateReadyUserId !== currentUserId) return;
+    const timer = window.setTimeout(() => {
+      const settings = allUsers.find((user) => user.id === currentUserId)?.settings || DEFAULT_USER_SETTINGS;
+      fetch('/api/workspace/state', {
+        method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ strategies, settings }),
+      }).then((response) => {
+        if (!response.ok) console.warn('Workspace state persistence failed (HTTP ' + response.status + ').');
+      }).catch((error) => console.warn('Workspace state persistence is unavailable.', error));
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [currentUserId, isAuthenticated, workspaceStateReadyUserId, strategies, allUsers]);
+
+  useEffect(() => {
+    if (paperStateReadyUserId !== currentUserId && (isAuthenticated || currentUserId !== 'user-trader-1')) return;
     writeWorkspaceValue(currentUserId, 'trades', tradeHistory);
-  }, [currentUserId, tradeHistory]);
+  }, [currentUserId, isAuthenticated, paperStateReadyUserId, tradeHistory]);
 
   useEffect(() => {
+    if (workspaceStateReadyUserId !== currentUserId && (isAuthenticated || currentUserId !== 'user-trader-1')) return;
     writeWorkspaceValue(currentUserId, 'suggestions', aiSuggestions);
-  }, [currentUserId, aiSuggestions]);
+  }, [currentUserId, isAuthenticated, workspaceStateReadyUserId, aiSuggestions]);
 
   useEffect(() => {
+    if (workspaceStateReadyUserId !== currentUserId && (isAuthenticated || currentUserId !== 'user-trader-1')) return;
     writeWorkspaceValue(currentUserId, 'engine-halted', algoEngineHalted);
-  }, [currentUserId, algoEngineHalted]);
+  }, [currentUserId, isAuthenticated, workspaceStateReadyUserId, algoEngineHalted]);
 
   // Enforce strict role security: if not authenticated, never allow admin role
   const currentUser = useMemo(() => {
@@ -365,9 +541,20 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [allUsers, currentUserId, isAuthenticated]);
 
   const refreshBrokerStatuses = async () => {
+    if (!isAuthenticated || currentUser.role !== 'admin') return;
     try {
-      const dhanRes = await fetch('/api/dhan/status').catch(() => null);
-      if (dhanRes?.ok) setFyersStatus(await dhanRes.json());
+      const [fyersRes, kotakRes] = await Promise.all([
+        fetch('/api/fyers/status').catch(() => null),
+        fetch('/api/kotak-neo/status').catch(() => null),
+      ]);
+      if (fyersRes?.ok) {
+        const payload = await fyersRes.json();
+        if (payload.status) setFyersStatus(payload.status);
+      }
+      if (kotakRes?.ok) {
+        const payload = await kotakRes.json();
+        if (payload.status) setKotakStatus(payload.status);
+      }
     } catch {
       // ignore offline status polling error
     }
@@ -470,10 +657,11 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const res = await fetch('/api/market/quotes');
       if (res.ok) {
         const data = await res.json();
-        setLiveFeedError(null);
+        setMarketSessionOpen(typeof data.marketOpen === 'boolean' ? data.marketOpen : null);
+        setLiveFeedError(data.stale ? (data.error || 'Showing stale quotes while Dhan refresh is delayed.') : null);
         const latency = Math.round(performance.now() - t0);
         setLiveFeedLatency(latency);
-        setIsLiveFeedActive(true);
+        setIsLiveFeedActive(!data.stale && data.marketOpen !== false);
         if (data.source) {
           setActiveQuoteSource(data.source);
         }
@@ -507,17 +695,15 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       } else {
         const data = await res.json().catch(() => ({}));
+        setMarketSessionOpen(null);
         setLiveFeedError(data.error || `Live market quote request failed (HTTP ${res.status}).`);
         setIsLiveFeedActive(false);
-        setInstruments(UNPRICED_INSTRUMENTS);
-        setSelectedInstrument((current) => UNPRICED_INSTRUMENTS.find((item) => item.symbol === current.symbol) || UNPRICED_INSTRUMENTS[0]);
       }
     } catch (err) {
-      console.warn('Live market quote request failed; quote values were cleared:', err);
+      console.warn('Live market quote request failed:', err);
+      setMarketSessionOpen(null);
       setLiveFeedError(err instanceof Error ? err.message : 'Could not reach the Dhan quote service.');
       setIsLiveFeedActive(false);
-      setInstruments(UNPRICED_INSTRUMENTS);
-      setSelectedInstrument((current) => UNPRICED_INSTRUMENTS.find((item) => item.symbol === current.symbol) || UNPRICED_INSTRUMENTS[0]);
     }
   };
 
@@ -531,7 +717,9 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     forceAppend: boolean = false,
     overrideBroker?: DataBrokerProvider,
     requireFreshFyers: boolean = false,
-    exactDateRange?: { from: string; to: string }
+    exactDateRange?: { from: string; to: string },
+    signal?: AbortSignal,
+    canonicalOneMinuteBacktest?: boolean
   ): Promise<HistoricalFetchResponse> => {
     const broker = overrideBroker || dataBroker;
     try {
@@ -539,8 +727,8 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         range
       )}&interval=${encodeURIComponent(interval)}${
         forceAppend ? '&append=true' : ''
-      }${requireFreshFyers ? '&fresh=true' : ''}${exactDateRange ? `&startDate=${encodeURIComponent(exactDateRange.from)}&endDate=${encodeURIComponent(exactDateRange.to)}` : ''}`;
-      const res = await fetch(url);
+      }${requireFreshFyers ? '&fresh=true' : ''}${canonicalOneMinuteBacktest ? '&backtestCanonical=1' : ''}${exactDateRange ? `&startDate=${encodeURIComponent(exactDateRange.from)}&endDate=${encodeURIComponent(exactDateRange.to)}` : ''}`;
+      const res = await fetch(url, { signal });
       const responseData = await res.json().catch(() => ({}));
       if (res.ok) {
         const data = responseData;
@@ -554,6 +742,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             maxAllowed: data.maxAllowed || (interval === '1h' ? '1y' : '5y'),
             range: data.range || range,
             meta: data.meta,
+            sqlCache: data.sqlCache && typeof data.sqlCache === 'object' ? data.sqlCache : undefined,
           };
         }
       }
@@ -599,40 +788,12 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   useEffect(() => {
     refreshLiveQuotes(dataBroker);
-    const interval = setInterval(() => refreshLiveQuotes(dataBroker), 4000);
+    // Poll the server cache frequently so the UI recovers quickly after a
+    // transient failure; the server's quote cache and Dhan limiter prevent
+    // this from becoming another provider request on every poll.
+    const interval = setInterval(() => refreshLiveQuotes(dataBroker), 5000);
     return () => clearInterval(interval);
   }, [dataSourceMode, dataBroker]);
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setPaperBots((prevBots) =>
-        prevBots.map((bot) => {
-          if (bot.status !== 'active' || !bot.activePosition) return bot;
-          const inst = instruments.find((i) => i.symbol === bot.symbol);
-          if (!isLiveFeedActive || !inst || !Number.isFinite(inst.lastPrice) || inst.lastPrice <= 0 || bot.segment === 'FNO') return bot;
-          const currentPrice = inst.lastPrice;
-          const grossPnl =
-            bot.activePosition.side === 'BUY'
-              ? (currentPrice - bot.activePosition.entryPrice) * bot.activePosition.quantity
-              : (bot.activePosition.entryPrice - currentPrice) * bot.activePosition.quantity;
-          const pnlPercent = Number(
-            (((currentPrice - bot.activePosition.entryPrice) / bot.activePosition.entryPrice) * 100).toFixed(2)
-          );
-
-          return {
-            ...bot,
-            currentPnl: Number(grossPnl.toFixed(2)),
-            currentPnlPercent: pnlPercent,
-            activePosition: {
-              ...bot.activePosition,
-              currentPrice,
-            },
-          };
-        })
-      );
-    }, 2000);
-    return () => clearInterval(interval);
-  }, [instruments, isLiveFeedActive]);
 
   /** Server session assigns account identity and role. */
   const login = async (identifier: string, password: string, mode: 'login' | 'register' = 'login', name = '') => {
@@ -648,13 +809,20 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       const authUser = payload.user;
       const account = profileFromAuthUser(authUser);
+      setIsAuthenticated(false);
+      setPaperStateReadyUserId(null);
+      setWorkspaceStateReadyUserId(null);
+      setCurrentUserId(account.id);
       loadWorkspace(account.id);
+      const workspaceSettings = await restoreUserWorkspaceState(account.id, account.settings || DEFAULT_USER_SETTINGS);
+      const accountWithSettings = { ...account, settings: workspaceSettings };
+      await restorePaperTradingState(account.id);
       if (authUser.role === 'admin') {
         const usersResponse = await fetch('/api/admin/users', { credentials: 'same-origin' });
         const accounts = usersResponse.ok ? (await usersResponse.json()).users : [];
-        setAllUsers([account, ...accounts.map((user: any) => profileFromAuthUser(user))]);
+        setAllUsers([accountWithSettings, ...accounts.map((user: any) => profileFromAuthUser(user))]);
       } else {
-        setAllUsers([account]);
+        setAllUsers([accountWithSettings]);
       }
       setCurrentUserId(account.id);
       setIsAuthenticated(true);
@@ -667,7 +835,10 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const logout = () => {
     fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
     setIsAuthenticated(false);
+    setPaperStateReadyUserId(null);
+    setWorkspaceStateReadyUserId(null);
     setCurrentUserId('user-trader-1');
+    loadWorkspace('user-trader-1');
   };
 
   const verifyActionPassword = async (password: string): Promise<boolean> => {
@@ -808,6 +979,9 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const deployBot = (strategyId: string, capitalINR: number = 50000): { success: boolean; message: string } => {
+    if (!isAuthenticated || paperStateReadyUserId !== currentUser.id || workspaceStateReadyUserId !== currentUser.id) {
+      return { success: false, message: 'Sign in and wait for your paper account and strategy workspace to finish loading before deployment.' };
+    }
     if (algoEngineHalted) {
       const msg = 'Algo Engine is currently HALTED by the Emergency Kill Switch. Reset engine before deploying strategies.';
       setLastRiskAlert(msg);
@@ -827,13 +1001,16 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return { success: false, message: validation.reason || 'Upgrade required' };
     }
 
-    const inst = instruments.find((i) => i.symbol === strat.symbol) || instruments[0];
+    const inst = instruments.find((i) => i.symbol === strat.symbol);
     if (!isLiveFeedActive || !inst || !Number.isFinite(inst.lastPrice) || inst.lastPrice <= 0) {
-      return { success: false, message: 'Cannot deploy: a verified live market quote for this underlying is not currently available.' };
+      return { success: false, message: 'Cannot deploy: a verified live market quote for ' + strat.symbol + ' is not currently available.' };
     }
-    if (strat.segment === 'FNO') {
-      return { success: false, message: 'Cannot deploy an F&O paper bot yet: live option-contract quotes are not connected to the bot execution loop. No underlying-price premium estimate will be used.' };
+    const conditionErrors = validateStrategyConditions(strat);
+    if (conditionErrors.length) {
+      return { success: false, message: `Cannot deploy an invalid strategy: ${conditionErrors.join(' ')}` };
     }
+    const dataIssues = validatePaperStrategyData(strat);
+    if (dataIssues.length) return { success: false, message: `Cannot deploy this paper strategy: ${dataIssues.join(' ')}` };
     // Rule 7: Insufficient Margin Fallback (Virtual Paper Trades)
     const availableVirtualMargin = Math.max(
       0,
@@ -855,50 +1032,14 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return { success: false, message: msg };
     }
 
-    // Rule 8: Always Buy First Then Sell sequencing
-    const orderPlan = buildSequencedOrderPlan(strat, inst.lastPrice);
-    const orderSequenceStrings = orderPlan.map(
-      (p) => `#${p.sequenceNumber} ${p.action} ${p.label} (${p.quantity} qty)`
-    );
-
-    let contractDisplay = strat.symbol;
-    let initialPrice = inst.lastPrice;
-    let qty = strat.equityShares || 50;
-    let side: 'BUY' | 'SELL' = 'BUY';
-    let stopLossPrice = Number((initialPrice * (1 - (strat.stopLossPercent || 15) / 100)).toFixed(2));
-    let targetPrice = Number((initialPrice * (1 + (strat.targetPercent || 30) / 100)).toFixed(2));
-
-    if (strat.strategyType === 'MULTI_LEG_OPTIONS' && strat.multiLegs && strat.multiLegs.length > 0) {
-      const orderedLegs = orderLegsBuyFirst(strat.multiLegs);
-      const legSummary = orderedLegs
-        .map((l) => `${l.action} ${l.targetPremium ? `₹${l.targetPremium}` : l.strikeSelection} ${l.optionType}`)
-        .join(' → ');
-      const expiryDesc = orderedLegs[0]?.expiryType === 'NEXT_WEEKLY' ? 'Next Wkly (+1)' : 'Current Wkly';
-      const lots = orderedLegs[0]?.lots || 1;
-      contractDisplay = `${strat.symbol} ${legSummary} (${lots}L · ${expiryDesc})`;
-      const totalPremium = orderedLegs.reduce((acc, l) => acc + (l.targetPremium || 25), 0);
-      initialPrice = totalPremium;
-      const lotSize = orderedLegs[0]?.lotSize || 65;
-      qty = lots * lotSize;
-      side = orderedLegs[0]?.action === 'SELL' ? 'SELL' : 'BUY';
-      const adjRule = strat.adjustmentRules?.[0];
-      if (adjRule && adjRule.triggerValue) {
-        stopLossPrice = adjRule.triggerValue * orderedLegs.length;
+    if (strat.segment === 'EQUITY') {
+      const quantity = Math.floor(strat.equityShares || 1);
+      if (!Number.isFinite(quantity) || quantity < 1 || quantity * inst.lastPrice > capitalINR) {
+        return { success: false, message: 'Allocated paper capital is insufficient for the configured equity quantity.' };
       }
-    } else if (strat.strategyType === 'ORB_BREAKOUT') {
-      const orb = strat.orbConfig;
-      contractDisplay = `${strat.symbol} ORB (${orb?.rangeStartTime || '09:15'}-${orb?.rangeEndTime || '09:30'}) Breakout`;
-      initialPrice = inst.lastPrice;
-      const lots = orb?.lots || 2;
-      qty = lots * 65;
-    } else if (strat.fnoConfig) {
-      const details = resolveFnoContractDetails(strat.symbol, inst.lastPrice, strat.fnoConfig);
-      contractDisplay = details.contractDisplay;
-      initialPrice = details.initialPrice;
-      qty = details.quantity;
-      stopLossPrice = Number((initialPrice * (1 - (strat.stopLossPercent || 15) / 100)).toFixed(2));
-      targetPrice = Number((initialPrice * (1 + (strat.targetPercent || 30) / 100)).toFixed(2));
     }
+    const contractDisplay = strat.symbol;
+    const orderSequenceStrings = ['Waiting for the next completed-candle strategy signal'];
 
     const newBot: PaperBot = {
       id: `bot-${Date.now()}`,
@@ -914,19 +1055,13 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       requiredMargin: marginCheck.requiredMargin,
       executionMode: 'PAPER',
       orderSequenceLog: orderSequenceStrings,
+      realizedPnl: 0,
+      runtimeUpdatedAt: Date.now(),
+      controlUpdatedAt: Date.now(),
       currentPnl: 0,
       currentPnlPercent: 0,
       tradesCount: 0,
       winCount: 0,
-      activePosition: {
-        side,
-        entryPrice: initialPrice,
-        currentPrice: initialPrice,
-        quantity: qty,
-        stopLoss: stopLossPrice,
-        target: targetPrice,
-        entryTime: formatToIST(Date.now()),
-      },
       createdAt: new Date().toISOString(),
     };
 
@@ -941,149 +1076,23 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setLastRiskAlert(null);
     return {
       success: true,
-      message: `Bot deployed (${orderSequenceStrings[0] || 'BUY-First verified'}) for ${contractDisplay}!`,
+      message: `Paper strategy started for ${contractDisplay}. It is waiting for a completed-candle entry signal; F&O legs will require fresh exact Dhan contract quotes. No position has been opened yet.`,
     };
   };
 
   const deployLiveBot = async (
-    strategyId: string,
-    conditions: LiveDeployConditions,
-    password: string
+    _strategyId: string,
+    _conditions: LiveDeployConditions,
+    _password: string
   ): Promise<{ success: boolean; message: string; requiresAdminBrokerContact?: boolean }> => {
-    if (algoEngineHalted) {
-      const msg = 'Algo Engine is HALTED due to Emergency Kill Switch. Reset engine before deploying live trades.';
-      setLastRiskAlert(msg);
-      return { success: false, message: msg };
-    }
-
-    const strat = strategies.find((s) => s.id === strategyId);
-    if (!strat) return { success: false, message: 'Strategy not found.' };
-
-    if (!(await verifyActionPassword(password))) {
-      return { success: false, message: 'Account password verification failed. No deployment was attempted.' };
-    }
-
-    const inst = instruments.find((i) => i.symbol === strat.symbol) || instruments[0];
-    if (!isLiveFeedActive || !inst || !Number.isFinite(inst.lastPrice) || inst.lastPrice <= 0) {
-      return { success: false, message: 'Cannot deploy: a verified live quote for this underlying is not currently available.' };
-    }
-    const reqMargin = Math.max(
-      conditions.capitalAllocated || 0,
-      estimateStrategyRequiredMargin(strat, inst.lastPrice, conditions.lots)
-    );
-
-    const eligibility = validateLiveDeployEligibility({
-      user: currentUser,
-      strategy: strat,
-      spotPrice: inst.lastPrice,
-      algoEngineHalted,
-      conditions,
-      requirePasswordCheck: false,
-    });
-
-    if (!eligibility.allowed) {
-      const errMsg = eligibility.reason || 'Live broker deployment blocked by risk governance.';
-      setLastRiskAlert(errMsg);
-      return {
-        success: false,
-        message: errMsg,
-        requiresAdminBrokerContact: eligibility.code === 'CONTACT_ADMIN_CONNECT_BROKER',
-      };
-    }
-
-    const orderPlan = buildSequencedOrderPlan(strat, inst.lastPrice);
-    const orderSequenceStrings = orderPlan.map(
-      (p) => `#${p.sequenceNumber} ${p.action} ${p.label} (${p.quantity} qty)`
-    );
-    const conn = currentUser.brokerConnection!;
-
-    try {
-      const dispatch = await fetch('/api/broker/live-deploy', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          broker: conn.broker,
-          strategyName: strat.name,
-          symbol: strat.symbol,
-          legs: strat.multiLegs || [],
-          conditions,
-        }),
-      });
-      const dispatchResult = await dispatch.json().catch(() => ({}));
-      if (!dispatch.ok || dispatchResult.success !== true) {
-        return { success: false, message: dispatchResult.error || 'Broker did not confirm a real order dispatch. No live bot was created.' };
-      }
-    } catch (error) {
-      return { success: false, message: error instanceof Error ? error.message : 'Broker order dispatch could not be verified. No live bot was created.' };
-    }
-
-    const orderedLegs = strat.multiLegs && strat.multiLegs.length > 0 ? orderLegsBuyFirst(strat.multiLegs) : [];
-    const contractDisplay =
-      orderedLegs.length > 0
-        ? `${strat.symbol} ${orderedLegs.map((l) => `${l.action} ${l.optionType}`).join(' → ')} [LIVE · ${conn.broker.toUpperCase()}]`
-        : `${strat.symbol} [LIVE · ${conn.broker.toUpperCase()}]`;
-
-    const lotSize = inst.lotSize || 65;
-    const qty = strat.segment === 'FNO' ? (conditions.lots || 1) * lotSize : conditions.lots || 10;
-    const entryPrice = inst.lastPrice;
-    const slPrice = Number((entryPrice * (1 - (strat.stopLossPercent || 15) / 100)).toFixed(2));
-    const tpPrice = Number((entryPrice * (1 + (strat.targetPercent || 30) / 100)).toFixed(2));
-
-    const liveBot: PaperBot = {
-      id: `live-bot-${Date.now()}`,
-      strategyId: strat.id,
-      strategyName: strat.name,
-      userId: currentUser.id,
-      userName: currentUser.name,
-      segment: strat.segment,
-      symbol: strat.symbol,
-      contractDisplay,
-      status: 'active',
-      allocatedCapital: conditions.capitalAllocated,
-      requiredMargin: reqMargin,
-      executionMode: 'LIVE_BROKER',
-      executionBroker: conn.broker,
-      liveConditions: conditions,
-      orderSequenceLog: orderSequenceStrings,
-      currentPnl: 0,
-      currentPnlPercent: 0,
-      tradesCount: 0,
-      winCount: 0,
-      activePosition: {
-        side: orderedLegs[0]?.action || 'BUY',
-        entryPrice,
-        currentPrice: entryPrice,
-        quantity: qty,
-        stopLoss: slPrice,
-        target: tpPrice,
-        entryTime: formatToIST(Date.now()),
-      },
-      createdAt: new Date().toISOString(),
-    };
-
-    setAllUsers((prev) =>
-      prev.map((u) => {
-        if (u.id !== currentUser.id || !u.brokerConnection) return u;
-        return {
-          ...u,
-          brokerConnection: {
-            ...u.brokerConnection,
-            availableLiveMargin: Math.max(0, (u.brokerConnection.availableLiveMargin || 0) - reqMargin),
-          },
-        };
-      })
-    );
-    setPaperBots((prev) => [liveBot, ...prev]);
-    setLastRiskAlert(null);
-
     return {
-      success: true,
-      message: `Live deployment armed on ${conn.broker.toUpperCase()} (${conditions.executionStartTime}–${conditions.executionEndTime} IST). Order Sequence: ${orderSequenceStrings.join(' → ')}`,
+      success: false,
+      message: 'Live routing is unavailable on this server. No broker request was made and no live bot was created.',
     };
   };
 
   const pauseBot = (botId: string) => {
-    setPaperBots((prev) => prev.map((b) => (b.id === botId ? { ...b, status: 'paused' } : b)));
+    setPaperBots((prev) => prev.map((b) => (b.id === botId ? { ...b, status: 'paused', controlUpdatedAt: Date.now() } : b)));
   };
 
   const resumeBot = (botId: string) => {
@@ -1091,20 +1100,66 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setLastRiskAlert('Algo Engine is halted by Global Kill Switch. Reset engine before resuming strategies.');
       return;
     }
-    setPaperBots((prev) => prev.map((b) => (b.id === botId ? { ...b, status: 'active' } : b)));
+    setPaperBots((prev) => prev.map((b) => (b.id === botId ? { ...b, status: 'active', controlUpdatedAt: Date.now() } : b)));
   };
 
-  const squareOffBot = (botId: string) => {
+  const squareOffBot = (botId: string, exit?: { price?: number; status?: 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF' }) => {
     const targetBot = paperBots.find((b) => b.id === botId);
-    if (!targetBot) return;
+    if (!targetBot || targetBot.status === 'stopped' || paperSquareOffInProgressRef.current.has(botId)) return false;
+    paperSquareOffInProgressRef.current.add(botId);
 
-    if (targetBot.activePosition) {
+    let realizedNetPnl: number | null = null;
+    const hasOptionPosition = Boolean(targetBot.activeOptionPositions?.length);
+    if (targetBot.segment === 'FNO' && targetBot.activePosition && !hasOptionPosition) {
+      setLastRiskAlert('This legacy F&O position has no verified option contract and cannot be safely squared off from its stored price.');
+      paperSquareOffInProgressRef.current.delete(botId);
+      return false;
+    }
+    if (hasOptionPosition) {
+      const strategy = strategies.find((item) => item.id === targetBot.strategyId);
+      if (!strategy) {
+        setLastRiskAlert('Cannot square off this F&O paper position because its saved strategy is unavailable.');
+        paperSquareOffInProgressRef.current.delete(botId);
+        return false;
+      }
+      try {
+        const defaults = allUsers.find((user) => user.id === targetBot.userId)?.settings;
+        const result = squareOffPaperOptionPositionsAtLastMark({
+          bot: targetBot,
+          strategy,
+          timestamp: Date.now(),
+          assumptions: {
+            slippagePercent: defaults?.defaultSlippagePercent ?? 0.05,
+            bidAskSpreadPercent: defaults?.defaultBidAskSpreadPercent ?? 0,
+            brokeragePerOrder: defaults?.defaultBrokeragePerOrder ?? 20,
+          },
+          auditLabel: 'USER PAPER SQUARE-OFF',
+        });
+        if (!result.trade) {
+          paperSquareOffInProgressRef.current.delete(botId);
+          return false;
+        }
+        realizedNetPnl = result.trade.netPnl;
+        setTradeHistory((prev) => [result.trade!, ...prev]);
+      } catch (error) {
+        setLastRiskAlert(error instanceof Error ? error.message : 'F&O paper square-off failed because a fresh verified option quote is unavailable.');
+        paperSquareOffInProgressRef.current.delete(botId);
+        return false;
+      }
+    } else if (targetBot.activePosition) {
+      const squareOffTime = formatToIST(Date.now());
+      const exitPrice = Number.isFinite(exit?.price) && Number(exit?.price) > 0
+        ? Number(exit?.price)
+        : targetBot.activePosition.currentPrice;
       const charges = calculateIndianCharges({
         segment: targetBot.segment,
         isOptions: targetBot.segment === 'FNO',
-        buyPrice: targetBot.activePosition.entryPrice,
-        sellPrice: targetBot.activePosition.currentPrice,
+        buyPrice: targetBot.activePosition.side === 'BUY' ? targetBot.activePosition.entryPrice : exitPrice,
+        sellPrice: targetBot.activePosition.side === 'BUY' ? exitPrice : targetBot.activePosition.entryPrice,
         quantity: targetBot.activePosition.quantity,
+        buyDate: targetBot.activePosition.side === 'BUY' ? targetBot.activePosition.entryTime : squareOffTime,
+        sellDate: targetBot.activePosition.side === 'BUY' ? squareOffTime : targetBot.activePosition.entryTime,
+        brokeragePerOrder: allUsers.find((user) => user.id === targetBot.userId)?.settings?.defaultBrokeragePerOrder ?? 20,
       });
 
       const newTrade: ExecutedTrade = {
@@ -1116,16 +1171,28 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         contractDisplay: targetBot.contractDisplay,
         side: targetBot.activePosition.side,
         entryPrice: targetBot.activePosition.entryPrice,
-        exitPrice: targetBot.activePosition.currentPrice,
+        exitPrice,
         quantity: targetBot.activePosition.quantity,
         grossPnl: charges.grossPnl,
         brokerageAndTaxes: charges.totalCharges,
         netPnl: charges.netPnl,
+        chargeBreakdown: {
+          brokerage: charges.brokerage,
+          stt: charges.stt,
+          exchangeTurnoverCharges: charges.exchangeTurnoverCharges,
+          gst: charges.gst,
+          sebiCharges: charges.sebiCharges,
+          stampDuty: charges.stampDuty,
+          totalCharges: charges.totalCharges,
+          scheduleId: charges.scheduleId,
+          usesEstimatedLegacyExchangeRates: charges.usesEstimatedLegacyExchangeRates,
+        },
         entryTime: targetBot.activePosition.entryTime,
-        exitTime: formatToIST(Date.now()),
-        status: 'SQUARED_OFF',
+        exitTime: squareOffTime,
+        status: exit?.status || 'SQUARED_OFF',
       };
 
+      realizedNetPnl = newTrade.netPnl;
       setTradeHistory((prev) => [newTrade, ...prev]);
     }
 
@@ -1158,19 +1225,31 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           ? {
               ...b,
               status: 'stopped',
-              tradesCount: targetBot.activePosition ? b.tradesCount + 1 : b.tradesCount,
+              tradesCount: targetBot.activePosition || hasOptionPosition ? b.tradesCount + 1 : b.tradesCount,
+              winCount: realizedNetPnl !== null && realizedNetPnl > 0 ? b.winCount + 1 : b.winCount,
+              currentPnl: realizedNetPnl !== null ? Number(((b.realizedPnl || 0) + realizedNetPnl).toFixed(2)) : b.currentPnl,
               activePosition: undefined,
+              activeOptionPositions: undefined,
+              openPnlPeak: undefined,
+              realizedPnl: realizedNetPnl !== null ? (b.realizedPnl || 0) + realizedNetPnl : b.realizedPnl,
+              runtimeUpdatedAt: Date.now(),
+              controlUpdatedAt: Date.now(),
             }
           : b
       )
     );
+    paperSquareOffInProgressRef.current.delete(botId);
+    return true;
   };
 
   // Rule 9: Individual Strategy Killing Switch
   const killSingleBot = (botId: string) => {
     const targetBot = paperBots.find((b) => b.id === botId);
     if (!targetBot) return { success: false, message: 'Strategy bot not found.' };
-    squareOffBot(botId);
+    const closed = squareOffBot(botId);
+    if ((targetBot.activePosition || targetBot.activeOptionPositions?.length) && !closed) {
+      return { success: false, message: 'The position remains open because its verified market quote is unavailable or stale.' };
+    }
     setPaperBots((prev) =>
       prev.map((b) =>
         b.id === botId
@@ -1180,6 +1259,8 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               killedIndividually: true,
               killedAt: formatToIST(Date.now()),
               activePosition: undefined,
+              activeOptionPositions: undefined,
+              controlUpdatedAt: Date.now(),
             }
           : b
       )
@@ -1192,13 +1273,15 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const deleteBot = (botId: string) => {
     const target = paperBots.find((b) => b.id === botId);
-    if (target && target.activePosition) {
-      squareOffBot(botId);
+    if (!target) return false;
+    if (target && (target.activePosition || target.activeOptionPositions?.length)) {
+      if (!squareOffBot(botId)) return false;
     }
     setPaperBots((prev) => {
       const next = prev.filter((b) => b.id !== botId);
       return next;
     });
+    return true;
   };
 
   const updateBot = (botId: string, updates: Partial<PaperBot>) => {
@@ -1229,48 +1312,72 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   };
 
-  const killAllBots = () => {
-    paperBots.forEach((bot) => {
-      if (bot.activePosition) {
-        squareOffBot(bot.id);
-      }
-    });
-    setPaperBots((prev) => prev.map((b) => ({ ...b, status: 'stopped', activePosition: undefined })));
-  };
-
-  // Local paper-trading stop. The server has no execution engine or personal broker adapter.
+  // This stops the authenticated account's server-side paper entries; it never dispatches broker orders.
   const executeGlobalKillSwitch = async (password: string) => {
-    const passValid = await verifyActionPassword(password);
-    if (!passValid) {
-      return {
-        success: false,
-        message: 'Incorrect confirmation password. Kill switch verification failed.',
-        squaredOffCount: 0,
-      };
-    }
-
-    const activeCount = paperBots.filter((b) => b.status === 'active' || b.activePosition).length;
-    killAllBots();
-    setAlgoEngineHalted(true);
-
     try {
-      await fetch('/api/broker/kill-switch', {
+      const response = await fetch('/api/broker/kill-switch', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: currentUser.id, killedBotsCount: activeCount }),
+        body: JSON.stringify({ password }),
       });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || payload?.success !== true) {
+        const message = `Server paper halt was not confirmed: ${payload?.error || `HTTP ${response.status}`}. The server may still be running paper strategies.`;
+        setLastRiskAlert(message);
+        return { success: false, message, squaredOffCount: 0 };
+      }
+      const state = payload.state;
+      if (state && Array.isArray(state.bots) && Array.isArray(state.tradeHistory)) {
+        const serverBots = state.bots.filter((bot: PaperBot) => bot.userId === currentUser.id && bot.executionMode === 'PAPER');
+        setPaperBots(serverBots);
+        setTradeHistory(state.tradeHistory);
+        paperServerUpdatedAtRef.current = Number(state.updatedAt || 0);
+        const serverById = new Map<string, PaperBot>(serverBots.map((bot: PaperBot) => [bot.id, bot] as const));
+        const marginToRelease = paperBots
+          .filter((bot) => (bot.status === 'active' || Boolean(bot.activePosition)) && !serverById.get(bot.id)?.activePosition)
+          .reduce((sum, bot) => sum + (bot.requiredMargin || bot.allocatedCapital || 0), 0);
+        if (marginToRelease > 0) {
+          setAllUsers((prev) => prev.map((user) => user.id === currentUser.id
+            ? { ...user, utilizedMargin: Math.max(0, user.utilizedMargin - marginToRelease) }
+            : user));
+        }
+      }
+      setAlgoEngineHalted(true);
+      const pending = Number(payload.positionsAwaitingQuote || 0);
+      const unsupported = Number(payload.positionsUnsupportedForExit || 0);
+      const squaredOffCount = Number(payload.squaredOffCount || 0);
+      const message = pending || unsupported
+        ? `Server paper engine halted. ${squaredOffCount} virtual position(s) squared off; ${pending} await a fresh equity quote under exit monitoring and ${unsupported} lack supported exit pricing and remain paused for review. No broker orders were sent.`
+        : `Server paper engine halted. ${squaredOffCount} virtual position(s) squared off and ${Number(payload.stoppedCount || 0)} bot(s) stopped. No broker orders were sent.`;
+      setLastRiskAlert(message);
+      return { success: true, message, squaredOffCount };
     } catch {
-      // continue cleanly
+      const message = 'Could not confirm the server paper halt. The server may still be running strategies; restore the connection and check the saved paper state before relying on the halt.';
+      setLastRiskAlert(message);
+      return { success: false, message, squaredOffCount: 0 };
     }
-
-    const msg = `${activeCount} local paper bot state(s) stopped. The stopped state is saved in this browser; no broker orders or positions were changed.`;
-    setLastRiskAlert(msg);
-    return { success: true, message: msg, squaredOffCount: activeCount };
   };
 
   const resumeAlgoEngine = () => {
-    setAlgoEngineHalted(false);
-    setLastRiskAlert(null);
+    if (!isAuthenticated) {
+      setAlgoEngineHalted(false);
+      setLastRiskAlert(null);
+      return;
+    }
+    fetch('/api/paper/resume', { method: 'POST', credentials: 'same-origin' })
+      .then(async (response) => {
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || payload?.success !== true) throw new Error(payload?.error || `HTTP ${response.status}`);
+        if (payload.state && Array.isArray(payload.state.bots) && Array.isArray(payload.state.tradeHistory)) {
+          setPaperBots(payload.state.bots.filter((bot: PaperBot) => bot.userId === currentUser.id && bot.executionMode === 'PAPER'));
+          setTradeHistory(payload.state.tradeHistory);
+          paperServerUpdatedAtRef.current = Number(payload.state.updatedAt || 0);
+        }
+        setAlgoEngineHalted(false);
+        setLastRiskAlert(null);
+      })
+      .catch((error) => setLastRiskAlert(`The server paper engine remains halted: ${error instanceof Error ? error.message : 'reset failed.'}`));
   };
 
   const publishSuggestion = (suggestion: AISuggestion) => {
@@ -1287,6 +1394,8 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return executeHistoricalBacktest(candles, strategy, {
       initialCapital: availableCap > 0 ? availableCap : 100000,
       slippagePercent: currentUser.settings?.defaultSlippagePercent ?? 0.05,
+      bidAskSpreadPercent: currentUser.settings?.defaultBidAskSpreadPercent ?? 0,
+      brokeragePerOrder: currentUser.settings?.defaultBrokeragePerOrder ?? 20,
       squareOffOnSlJump: currentUser.settings?.squareOffOnSlJump ?? true,
     });
   };
@@ -1309,19 +1418,28 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     periodMonths: number = 6,
     customCandles?: Candle[],
     dateFilter?: { startDate?: string; endDate?: string },
-    optionCandlesByLeg?: Record<string, Candle[]>
-  ): SimulationResult => {
+    optionCandlesByLeg?: Record<string, Candle[]>,
+    initialCapitalOverride?: number,
+    includeTicks = true,
+    signal?: AbortSignal
+  ): Promise<SimulationResult> => {
     const candles = resolveStrategyCandles(strategy, periodMonths, customCandles);
     const availableCap = Math.max(0, currentUser.virtualBalance - currentUser.utilizedMargin);
-    return generateSimulationTimeline(strategy, candles, {
-      initialCapital: availableCap > 0 ? availableCap : 100000,
+    const initialCapital = Number.isFinite(initialCapitalOverride) && (initialCapitalOverride || 0) > 0
+      ? Number(initialCapitalOverride)
+      : availableCap > 0 ? availableCap : 100000;
+    return runSimulationInWorker(strategy, candles, {
+      initialCapital,
       slippagePercent: currentUser.settings?.defaultSlippagePercent ?? 0.05,
+      bidAskSpreadPercent: currentUser.settings?.defaultBidAskSpreadPercent ?? 0,
+      brokeragePerOrder: currentUser.settings?.defaultBrokeragePerOrder ?? 20,
       startDate: dateFilter?.startDate,
       endDate: dateFilter?.endDate,
       squareOffOnSlJump: currentUser.settings?.squareOffOnSlJump ?? true,
       optionCandlesByLeg,
       requireRealFnoData: strategy.segment === 'FNO' && (strategy.multiLegs?.length || 0) > 0,
-    });
+      includeTicks,
+    }, signal);
   };
 
   return (
@@ -1358,6 +1476,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         refreshBrokerStatuses,
         dataSourceMode,
         liveFeedError,
+        marketSessionOpen,
         setDataSourceMode: () => setDataSourceMode('live'),
         isLiveFeedActive,
         liveFeedLatency,
@@ -1390,7 +1509,6 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         updateBot,
         deleteStrategy,
         updateStrategy,
-        killAllBots,
         publishSuggestion,
         runBacktest,
         runTickSimulation,

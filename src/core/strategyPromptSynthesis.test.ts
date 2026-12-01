@@ -71,6 +71,14 @@ describe('Strategy Studio Prompt-to-Architecture Synthesizer', () => {
     assert.strictEqual(strategy.orbConfig.squareOffTime, '15:15');
   });
 
+  it('keeps conjunctions and explicit alternatives in the synthesized entry-rule logic', () => {
+    const combined = parseStrategyPromptFallback('Buy NIFTY ATM CE when 9 EMA crosses above 21 EMA with RSI above 55');
+    assert.equal(combined.entryRules.length, 2);
+    assert.equal(combined.entryRuleLogic, 'AND');
+    const alternative = parseStrategyPromptFallback('Buy NIFTY ATM CE when 9 EMA crosses above 21 EMA or RSI above 55');
+    assert.equal(alternative.entryRuleLogic, 'OR');
+  });
+
   it('correctly maps official Indian Index lot sizes across all prompt targets', () => {
     assert.strictEqual(getOfficialNseLotSize('NIFTY', 'FNO'), 65);
     assert.strictEqual(getOfficialNseLotSize('FINNIFTY', 'FNO'), 60);

@@ -1,8 +1,7 @@
 /** Local SQLite time-series cache for verified broker option candles. */
-import fs from 'node:fs';
-import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Candle } from '../types/trading';
+import { getDataFilePath } from './dataDirectory';
 
 interface CoverageRange {
   from: string;
@@ -15,16 +14,21 @@ interface CachedSeriesResult {
 }
 
 function databasePath(): string {
-  const directory = path.resolve(process.cwd(), 'data');
-  fs.mkdirSync(directory, { recursive: true });
-  return path.join(directory, 'fno_market.sqlite');
+  return getDataFilePath('fno_market.sqlite');
 }
 
+const initializedDatabasePaths = new Set<string>();
+
 function openDatabase(): DatabaseSync {
-  const db = new DatabaseSync(databasePath());
+  const filePath = databasePath();
+  const db = new DatabaseSync(filePath);
+  db.exec('PRAGMA busy_timeout = 10000;');
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
+  `);
+  if (initializedDatabasePaths.has(filePath)) return db;
+  db.exec(`
     CREATE TABLE IF NOT EXISTS fno_option_candles (
       contract_symbol TEXT NOT NULL,
       interval TEXT NOT NULL,
@@ -64,10 +68,59 @@ function openDatabase(): DatabaseSync {
       contract_type TEXT NOT NULL,
       PRIMARY KEY (underlying_symbol, expiry_date, contract_symbol)
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS fno_api_daily_usage (
+      service TEXT NOT NULL,
+      usage_date TEXT NOT NULL,
+      request_count INTEGER NOT NULL,
+      PRIMARY KEY (service, usage_date)
+    ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS idx_fno_option_timestamp
       ON fno_option_candles (contract_symbol, interval, timestamp);
   `);
+  initializedDatabasePaths.add(filePath);
   return db;
+}
+
+/** Atomically consume one locally tracked provider request from a daily quota. */
+export function reserveFnoDailyApiRequest(service: string, usageDate: string, limit: number) {
+  if (!Number.isInteger(limit) || limit <= 0) return { allowed: true, used: 0, remaining: Number.POSITIVE_INFINITY };
+  const db = openDatabase();
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const current = db.prepare('SELECT request_count AS used FROM fno_api_daily_usage WHERE service=? AND usage_date=?')
+      .get(service, usageDate) as { used: number } | undefined;
+    const used = Number(current?.used || 0);
+    if (used >= limit) {
+      db.exec('COMMIT');
+      return { allowed: false, used, remaining: 0 };
+    }
+    const next = used + 1;
+    db.prepare(`INSERT INTO fno_api_daily_usage(service,usage_date,request_count) VALUES(?,?,?)
+      ON CONFLICT(service,usage_date) DO UPDATE SET request_count=excluded.request_count`).run(service, usageDate, next);
+    db.exec('COMMIT');
+    return { allowed: true, used: next, remaining: limit - next };
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
+    throw error;
+  } finally { db.close(); }
+}
+
+export function getFnoDailyApiUsage(service: string, usageDate: string) {
+  const db = openDatabase();
+  try {
+    const row = db.prepare('SELECT request_count AS used FROM fno_api_daily_usage WHERE service=? AND usage_date=?')
+      .get(service, usageDate) as { used: number } | undefined;
+    return Number(row?.used || 0);
+  } finally { db.close(); }
+}
+
+/** Confirm the shared market-history database accepts a read without scanning candle tables. */
+export function checkFnoTimeSeriesDatabase(): { available: true } {
+  const db = openDatabase();
+  try {
+    db.prepare('SELECT 1 AS ok').get();
+    return { available: true };
+  } finally { db.close(); }
 }
 
 function isoToEpoch(iso: string, endOfDay = false): number {
@@ -122,15 +175,22 @@ export function readFnoOptionSeries(
   }
 }
 
-/** Store candles and mark the successfully queried window, including valid no-data responses. */
-export function writeFnoOptionSeries(
+export function listFnoOptionCoverageRanges(contractSymbol: string, interval: string): CoverageRange[] {
+  const db = openDatabase();
+  try {
+    return db.prepare('SELECT range_from AS "from",range_to AS "to" FROM fno_option_coverage WHERE contract_symbol=? AND interval=? ORDER BY range_from')
+      .all(contractSymbol.toUpperCase(),interval.toLowerCase()) as unknown as CoverageRange[];
+  } finally { db.close(); }
+}
+
+/** Store multiple windows in one transaction while preserving each window's coverage boundary. */
+export function writeFnoOptionSeriesSegments(
   contractSymbol: string,
   interval: string,
-  rangeFrom: string,
-  rangeTo: string,
-  candles: Candle[],
+  segments: Array<{ rangeFrom:string; rangeTo:string; candles:Candle[] }>,
   provider = 'fyers-api-v3'
 ): void {
+  if(!segments.length)return;
   const db = openDatabase();
   try {
     db.exec('BEGIN IMMEDIATE');
@@ -145,17 +205,15 @@ export function writeFnoOptionSeries(
         low = excluded.low, close = excluded.close, volume = excluded.volume,
         source = excluded.source
     `);
-    for (const candle of candles) {
-      insertCandle.run(
-        symbol, resolution, candle.timestamp, candle.time,
-        candle.open, candle.high, candle.low, candle.close, candle.volume, provider
-      );
+    for (const segment of segments) for (const candle of segment.candles) {
+      insertCandle.run(symbol, resolution, candle.timestamp, candle.time,
+        candle.open, candle.high, candle.low, candle.close, candle.volume, provider);
     }
 
     const existing = db.prepare(
       'SELECT range_from AS "from", range_to AS "to" FROM fno_option_coverage WHERE contract_symbol = ? AND interval = ?'
     ).all(symbol, resolution) as unknown as CoverageRange[];
-    const merged = mergeCoverage([...existing, { from: rangeFrom, to: rangeTo }]);
+    const merged = mergeCoverage([...existing, ...segments.map(({rangeFrom,rangeTo})=>({from:rangeFrom,to:rangeTo}))]);
     db.prepare('DELETE FROM fno_option_coverage WHERE contract_symbol = ? AND interval = ?').run(symbol, resolution);
     const insertRange = db.prepare(
       'INSERT INTO fno_option_coverage (contract_symbol, interval, range_from, range_to) VALUES (?, ?, ?, ?)'
@@ -168,6 +226,18 @@ export function writeFnoOptionSeries(
   } finally {
     db.close();
   }
+}
+
+/** Store candles and mark the successfully queried window, including valid no-data responses. */
+export function writeFnoOptionSeries(
+  contractSymbol: string,
+  interval: string,
+  rangeFrom: string,
+  rangeTo: string,
+  candles: Candle[],
+  provider = 'fyers-api-v3'
+): void {
+  writeFnoOptionSeriesSegments(contractSymbol,interval,[{rangeFrom,rangeTo,candles}],provider);
 }
 
 export function readFnoExpiryDates(

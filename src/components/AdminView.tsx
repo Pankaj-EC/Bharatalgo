@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+﻿import React, { useState, useEffect } from 'react';
 import { useTrading } from '../context/TradingContext';
 import { AISuggestion, MarketSegment, SubscriptionTier } from '../types/trading';
 import { DataBrokerProvider } from '../core/calculations';
@@ -24,7 +24,7 @@ export const AdminView: React.FC = () => {
     allUsers,
     setUserTier,
     paperBots,
-    killAllBots,
+    setIsKillSwitchModalOpen,
     publishSuggestion,
     instruments,
     strategies,
@@ -203,7 +203,7 @@ export const AdminView: React.FC = () => {
       {toast && (
         <div className="p-3 bg-indigo-950/90 border border-indigo-700/60 text-indigo-200 text-xs rounded-lg flex items-center justify-between">
           <span>{toast}</span>
-          <button type="button" onClick={() => setToast(null)}>✕</button>
+          <button type="button" onClick={() => setToast(null)}>âœ•</button>
         </div>
       )}
 
@@ -218,7 +218,7 @@ export const AdminView: React.FC = () => {
             {allUsers.length}
           </div>
           <div className="text-[11px] text-slate-400 mt-1">
-            {eliteSubscribers} Elite · {proSubscribers} Pro · {freeUsersCount} Free
+            {eliteSubscribers} Elite Â· {proSubscribers} Pro Â· {freeUsersCount} Free
           </div>
         </div>
 
@@ -250,18 +250,15 @@ export const AdminView: React.FC = () => {
 
         <div className="bg-[#121A2D] border border-slate-800 rounded-xl p-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-rose-400">Global Circuit Breaker</span>
+            <span className="text-xs font-semibold text-rose-400">Account Paper Circuit Breaker</span>
             <AlertTriangle className="w-4 h-4 text-rose-400" />
           </div>
           <button
             type="button"
-            onClick={() => {
-              killAllBots();
-              showToast('Emergency circuit breaker: Squared off all running bots.');
-            }}
+            onClick={() => setIsKillSwitchModalOpen(true)}
             className="mt-2 w-full px-3 py-1.5 text-xs font-bold text-white bg-rose-700 hover:bg-rose-600 rounded-lg transition-colors flex items-center justify-center gap-1 shadow-sm"
           >
-            <span>Square Off All Bots</span>
+            <span>Halt Account Paper Entries</span>
           </button>
         </div>
       </div>
@@ -467,14 +464,14 @@ export const AdminView: React.FC = () => {
                       : 'bg-emerald-600 text-white'
                   }`}
                 >
-                  {diagResult.severity} · {diagResult.errorCode}
+                  {diagResult.severity} Â· {diagResult.errorCode}
                 </span>
                 <strong className="text-white">
                   {diagResult.symbol} ({diagResult.requestedInterval}, {diagResult.requestedRange})
                 </strong>
               </div>
               <span className="font-mono text-[11px] text-slate-300 tabular-nums">
-                Stored: {diagResult.storedBars} bars · Expected Min: {diagResult.expectedMinBars} bars
+                Stored: {diagResult.storedBars} bars Â· Expected Min: {diagResult.expectedMinBars} bars
               </span>
             </div>
 
@@ -494,7 +491,7 @@ export const AdminView: React.FC = () => {
                 <p className="text-indigo-300 font-medium">{diagResult.remediation}</p>
                 {diagCacheMeta && (
                   <p className="font-mono text-slate-400 pt-1">
-                    File: {diagCacheMeta.fileName} ({diagCacheMeta.earliestBarTime} → {diagCacheMeta.latestBarTime})
+                    File: {diagCacheMeta.fileName} ({diagCacheMeta.earliestBarTime} â†’ {diagCacheMeta.latestBarTime})
                   </p>
                 )}
               </div>
@@ -513,7 +510,7 @@ export const AdminView: React.FC = () => {
         </div>
         {brokerLinkRequests.length === 0 ? <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-sm text-slate-400">No broker link requests.</p> : <ul className="divide-y divide-slate-800">
           {brokerLinkRequests.map((request) => <li key={request.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
-            <div><p className="text-sm font-semibold text-white">{request.userName} <span className="font-normal text-slate-400">({request.userEmail})</span></p><p className="mt-1 text-xs text-slate-400">{request.broker.toUpperCase()} · {new Date(request.createdAt).toLocaleString()} · <span className="uppercase">{request.status}</span></p></div>
+            <div><p className="text-sm font-semibold text-white">{request.userName} <span className="font-normal text-slate-400">({request.userEmail})</span></p><p className="mt-1 text-xs text-slate-400">{request.broker.toUpperCase()} Â· {new Date(request.createdAt).toLocaleString()} Â· <span className="uppercase">{request.status}</span></p></div>
             {request.status === 'pending' && <button type="button" onClick={() => void reviewBrokerLinkRequest(request.id)} className="min-h-10 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/20">Mark reviewed</button>}
           </li>)}
         </ul>}
@@ -576,7 +573,7 @@ export const AdminView: React.FC = () => {
                     <td className="py-3 px-4 font-sans">
                       <div className="font-semibold text-white">{u.name}</div>
                       <div className="text-[11px] text-slate-400">
-                        {u.email} · <span className="uppercase">{u.role}</span>
+                        {u.email} Â· <span className="uppercase">{u.role}</span>
                       </div>
                     </td>
 
@@ -746,7 +743,7 @@ export const AdminView: React.FC = () => {
 
             <div>
               <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                Target 1 Price (₹)
+                Target 1 Price (â‚¹)
               </label>
               <input
                 type="number"
@@ -758,7 +755,7 @@ export const AdminView: React.FC = () => {
 
             <div>
               <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                Stop Loss (₹)
+                Stop Loss (â‚¹)
               </label>
               <input
                 type="number"
@@ -792,6 +789,8 @@ export const AdminView: React.FC = () => {
           </div>
         </form>
       </div>
+
+
     </div>
   );
 };
