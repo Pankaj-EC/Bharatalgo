@@ -1,9 +1,19 @@
 import type { Candle } from '../types/trading';
 import { calculateBlackScholes } from './blackScholes';
 import { dhanAtmStrike } from './dhanOptionContractUtils';
+import { isVerifiedDhanRollingContractIdentity } from './historicalIndexExpiryCalendar';
 
-export type StoredOptionBacktestRow={time:string;timestamp:number;strike:number;expiryDate:string;optionType:string;atmOffset:number;expiryStep?:number;expiryCycle?:'WEEKLY'|'MONTHLY'|'UNKNOWN';
+export type StoredOptionBacktestRow={underlying?:string;time:string;timestamp:number;strike:number;expiryDate:string;optionType:string;atmOffset:number;expiryStep?:number;expiryCycle?:'WEEKLY'|'MONTHLY'|'UNKNOWN';
   open:number;high:number;low:number;close:number;volume:number;impliedVolatilityPercent?:number;dataSource:string;providerContractId?:string;underlyingSpot:number};
+
+function verifiedRollingRow(row:StoredOptionBacktestRow,strikeInterval:number):boolean{
+  const expectedStrike=dhanAtmStrike(row.underlyingSpot,strikeInterval)+row.atmOffset*strikeInterval;
+  return row.dataSource==='dhan-rolling'&&Boolean(row.underlying)&&(row.expiryCycle==='WEEKLY'||row.expiryCycle==='MONTHLY')&&
+    Number.isFinite(expectedStrike)&&row.strike===expectedStrike&&
+    (row.optionType==='CE'||row.optionType==='PE')&&isVerifiedDhanRollingContractIdentity({sessionDate:row.time.slice(0,10),symbol:row.underlying!,
+      cycle:row.expiryCycle,expiryStep:(row.expiryStep??0) as 0|1,optionType:row.optionType,atmOffset:row.atmOffset,
+      expiryDate:row.expiryDate,providerContractId:row.providerContractId});
+}
 
 /** Return the exact expected timestamps absent from a stored/provider candle set. */
 export function findMissingExpectedTimestamps(expectedTimestamps:readonly number[],actualTimestamps:Iterable<number>):number[]{
@@ -29,11 +39,17 @@ export function filterVerifiedOptionContractCandles(input:{candles:Candle[];expe
   expectedExpiryAt:(timestamp:number)=>string|null;rollingExpiryMarker?:string}){
   return input.candles.filter(candle=>{
     if(!Number.isFinite(candle.strike)||!candle.strike||!candle.expiryDate)return false;
-    // A calendar inference cannot prove the exact contract behind a rolling API response.
-    if(candle.expiryDate.startsWith('ROLLING_')||candle.contractSymbol?.startsWith('DHAN_ROLLING'))return false;
     const expectedStrike=input.expectedStrikeAt(candle.timestamp);
     const expectedExpiry=input.expectedExpiryAt(candle.timestamp);
-    return expectedStrike!==null&&candle.strike===expectedStrike&&expectedExpiry!==null&&candle.expiryDate===expectedExpiry;
+    if(expectedStrike===null||candle.strike!==expectedStrike||expectedExpiry===null||candle.expiryDate!==expectedExpiry||candle.expiryDate.startsWith('ROLLING_'))return false;
+    if(candle.contractSymbol?.startsWith('DHAN_ROLLING_CONTRACT_V1:')){
+      return Boolean(candle.underlying&&(candle.expiryCycle==='WEEKLY'||candle.expiryCycle==='MONTHLY')&&
+        (candle.optionType==='CE'||candle.optionType==='PE')&&Number.isInteger(candle.atmOffset)&&
+        isVerifiedDhanRollingContractIdentity({sessionDate:candle.time.slice(0,10),symbol:candle.underlying,cycle:candle.expiryCycle,
+          expiryStep:(candle.expiryStep??0) as 0|1,optionType:candle.optionType,atmOffset:candle.atmOffset!,expiryDate:candle.expiryDate,
+          providerContractId:candle.contractSymbol}));
+    }
+    return !candle.contractSymbol?.startsWith('DHAN_ROLLING');
   });
 }
 
@@ -54,7 +70,7 @@ export function selectStoredOptionCandlesForLeg(input:{rows:StoredOptionBacktest
     const candidates=rows.filter(row=>row.optionType===input.optionType&&(input.selection||input.exactStrike!==undefined||
       (row.dataSource==='dhan-rolling'?row.atmOffset===input.offset:row.strike===Number((atm+input.offset*input.strikeInterval).toFixed(6))))&&
       (input.exactStrike===undefined||row.strike===input.exactStrike)&&(row.expiryStep??0)===(input.expiryStep??0)&&
-      row.dataSource!=='dhan-rolling'&&
+      (row.dataSource!=='dhan-rolling'||verifiedRollingRow(row,input.strikeInterval))&&
       (!input.expiryCycle||row.expiryCycle===input.expiryCycle)&&row.expiryCycle!=='UNKNOWN'&&
       !row.expiryDate.startsWith('ROLLING_')&&expectedExpiry!==null&&row.expiryDate===expectedExpiry);
     if(!candidates.length)continue;
@@ -76,6 +92,8 @@ export function selectStoredOptionCandlesForLeg(input:{rows:StoredOptionBacktest
     const row=ranked[0].row;
     candles.push({time:row.time,timestamp,open:row.open,high:row.high,low:row.low,close:row.close,volume:row.volume,
       strike:row.strike,expiryDate:row.expiryDate,underlyingSpot:row.underlyingSpot,
+      ...(row.underlying?{underlying:row.underlying}:{}),optionType:row.optionType as 'CE'|'PE',atmOffset:row.atmOffset,
+      ...(row.expiryCycle?{expiryCycle:row.expiryCycle}:{}),expiryStep:(row.expiryStep??0) as 0|1,dataSource:row.dataSource,
       ...(Number.isFinite(row.impliedVolatilityPercent)?{iv:row.impliedVolatilityPercent}:{}),
       contractSymbol:row.providerContractId||`${row.expiryDate} ${row.optionType} ${row.strike}`});
   }

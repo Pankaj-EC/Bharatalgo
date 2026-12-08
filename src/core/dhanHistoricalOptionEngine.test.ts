@@ -114,7 +114,7 @@ test('rolling rows store an exchange-rule-resolved expiry with explicit provenan
     expiryForTimestamp:()=>resolved});
   assert.equal(rows.length,1);
   assert.equal(rows[0].expiryDate,'2026-11-09');
-  assert.match(rows[0].providerContractId||'',/^DHAN_ROLLING_INFERRED:NSE_CALENDAR_INFERENCE_V1:NIFTY:WEEKLY:0:2026-11-09:/);
+  assert.match(rows[0].providerContractId||'',/^DHAN_ROLLING_CONTRACT_V1:NSE_CALENDAR_INFERENCE_V1:NIFTY:WEEKLY:0:2026-11-09:PROVIDER_WEEKLY_1:/);
 });
 
 test('Dhan rolling candles are stored without historical Security IDs when the current master has no matching expiry', () => {

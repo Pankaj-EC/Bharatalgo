@@ -7,6 +7,8 @@ const todayIST=()=>new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata
 const monthStart=(year:number,month:number)=>`${year}-${String(month+1).padStart(2,'0')}-01`;
 const monthEnd=(year:number,month:number)=>new Date(Date.UTC(year,month+1,0)).toISOString().slice(0,10);
 const formatEta=(ms:number)=>{const s=Math.max(1,Math.ceil(ms/1000));return s<60?`${s}s`:s<3600?`${Math.floor(s/60)}m ${s%60}s`:`${Math.floor(s/3600)}h ${Math.floor(s%3600/60)}m`;};
+type YearBatchMonth={month:number;status:'pending'|'running'|'complete'|'partial'|'failed'|'skipped';attempts:number;jobId?:string;error?:string};
+type YearBatch={year:number;symbol:string;cycle:'WEEKLY'|'MONTHLY';expiryStep:0|1;offsetBelow:number;offsetAbove:number;status:'running'|'paused'|'finished';months:YearBatchMonth[];updatedAt:number};
 
 export const AdminOptionsDatabase:React.FC<{ownerId:string;active:boolean}>=({ownerId,active})=>{
   const now=todayIST();
@@ -31,15 +33,21 @@ export const AdminOptionsDatabase:React.FC<{ownerId:string;active:boolean}>=({ow
   const [offsetBelow,setOffsetBelow]=useState(()=>Number.isInteger(savedPreferences.offsetBelow)?Math.max(0,Math.min(10,savedPreferences.offsetBelow)):10);
   const [offsetAbove,setOffsetAbove]=useState(()=>Number.isInteger(savedPreferences.offsetAbove)?Math.max(0,Math.min(10,savedPreferences.offsetAbove)):10);
   const [rangeAnchor,setRangeAnchor]=useState<string|null>(null);
+  const yearBatchKey=`algotrade:admin-options-year-batch:${ownerId}`;
+  const [yearBatch,setYearBatch]=useState<YearBatch|null>(()=>{try{const value=JSON.parse(localStorage.getItem(yearBatchKey)||'null');return value&&Array.isArray(value.months)?value:null;}catch{return null;}});
+  const [yearBatchBusy,setYearBatchBusy]=useState(false);
+  const saveYearBatch=(batch:YearBatch)=>{setYearBatch(batch);try{localStorage.setItem(yearBatchKey,JSON.stringify(batch));}catch{}};
 
+  const loadCoverage=async(targetYear=year,targetMonth=month)=>{
+    const query=new URLSearchParams({symbol,year:String(targetYear),month:String(targetMonth+1),interval,cycle,expiryStep:String(expiryStep),offsetBelow:String(offsetBelow),offsetAbove:String(offsetAbove)});
+    const response=await fetch(`/api/admin/market-data/dhan-options/database?${query}`,{credentials:'same-origin'});
+    const data=await response.json();if(!response.ok)throw new Error(data.error||'Could not read database coverage.');
+    return data;
+  };
   const refresh=async()=>{
     setBusy(true);setError('');
-    try{
-      const query=new URLSearchParams({symbol,year:String(year),month:String(month+1),interval,cycle,expiryStep:String(expiryStep),offsetBelow:String(offsetBelow),offsetAbove:String(offsetAbove)});
-      const response=await fetch(`/api/admin/market-data/dhan-options/database?${query}`,{credentials:'same-origin'});
-      const data=await response.json();if(!response.ok)throw new Error(data.error||'Could not read database coverage.');
-      setCoverage(data);
-    }catch(e){setError(e instanceof Error?e.message:'Could not read database coverage.');}
+    try{setCoverage(await loadCoverage());}
+    catch(e){setError(e instanceof Error?e.message:'Could not read database coverage.');}
     finally{setBusy(false);}
   };
   useEffect(()=>{if(active)void refresh();},[active,symbol,year,month,cycle,expiryStep,interval,offsetBelow,offsetAbove]);
@@ -66,19 +74,39 @@ export const AdminOptionsDatabase:React.FC<{ownerId:string;active:boolean}>=({ow
   const beginDownload=async()=>{
     if(!rangeStart||!rangeEnd||rangeStart>rangeEnd)return;
     if(rangeStart.slice(0,7)!==rangeEnd.slice(0,7)){setError('Download one calendar month at a time. Select a month on the calendar, then start its persistent job.');return;}
+    const selectedDate=new Date(`${rangeStart}T00:00:00Z`);
+    if(!Number.isFinite(selectedDate.getTime())){setError('Choose a valid date range before starting the repair.');return;}
+    let selectedCoverage:any;
+    setBusy(true);setError('');
+    try{
+      // Date inputs can be edited independently of the visible calendar. Load
+      // the selected month here so session checks never use stale coverage.
+      selectedCoverage=await loadCoverage(selectedDate.getUTCFullYear(),selectedDate.getUTCMonth());
+      setYear(selectedDate.getUTCFullYear());setMonth(selectedDate.getUTCMonth());
+      setCoverage(selectedCoverage);
+    }catch(e){setBusy(false);setError(e instanceof Error?e.message:'Could not read database coverage for the selected month.');return;}
+    setBusy(false);
     const expectedSeries=(offsetBelow+offsetAbove+1)*2;
-    const unsupportedCycleSet=new Set(cycleUnavailableDates);
-    const sessions=(coverage?.sessionDates||[]).filter((date:string)=>date>=rangeStart&&date<=rangeEnd&&!unsupportedCycleSet.has(date));
-    const unknownDates=calendarUnknownDates.filter(date=>date>=rangeStart&&date<=rangeEnd);
+    const unavailableDates:string[]=selectedCoverage.cycleUnavailableDates||[];
+    const unsupportedCycleSet=new Set(unavailableDates);
+    const calendarDays:any[]=selectedCoverage.calendarDays||[];
+    const auditRows:any[]=selectedCoverage.minuteAudit||[];
+    const apiSessions:string[]=Array.isArray(selectedCoverage.sessionDates)?selectedCoverage.sessionDates:[];
+    const verifiedSessionDates=apiSessions.length?apiSessions:auditRows.length?auditRows.map((row:any)=>row.date):
+      calendarDays.filter((day:any)=>day.kind==='regular'||day.kind==='special').map((day:any)=>day.date);
+    const sessions=verifiedSessionDates.filter((date:string)=>date>=rangeStart&&date<=rangeEnd&&!unsupportedCycleSet.has(date));
+    const unknownCalendarDates:string[]=selectedCoverage.calendarUnknownDates||calendarDays.filter((day:any)=>day.kind==='calendar-unknown').map((day:any)=>day.date);
+    const unknownDates=unknownCalendarDates.filter((date:string)=>date>=rangeStart&&date<=rangeEnd);
     if(unknownDates.length){setError(`Exchange session calendar is not verified for ${unknownDates.slice(0,5).join(', ')}${unknownDates.length>5?'…':''}. No download was started.`);return;}
     if(!sessions.length){
-      const unavailable=cycleUnavailableDates.filter((date:string)=>date>=rangeStart&&date<=rangeEnd);
+      const unavailable=unavailableDates.filter((date:string)=>date>=rangeStart&&date<=rangeEnd);
       setError(unavailable.length?`No ${cycle.toLowerCase()} ${symbol} options were listed for the selected range. Choose monthly expiry for later sessions.`:'The selected range has no verified trading sessions. No download was started.');
       return;
     }
-    const audits=minuteAudit.filter(row=>row.date>=rangeStart&&row.date<=rangeEnd);
+    const audits=auditRows.filter((row:any)=>row.date>=rangeStart&&row.date<=rangeEnd);
     const noTimestampGaps=audits.every(row=>Number(row.missingCommonMinuteCount||0)===0&&Number(row.missingSeriesCandles||0)===0);
-    const allStored=sessions.length>0&&sessions.every((date:string)=>Number((dayMap.get(date) as any)?.series||0)>=expectedSeries)&&noTimestampGaps;
+    const allStored=sessions.length>0&&sessions.every((date:string)=>Number(selectedCoverage.days?.find((day:any)=>day.date===date)?.series||0)>=expectedSeries)&&
+      audits.length===sessions.length&&noTimestampGaps;
     if(allStored){setError('');setNotice('This selection is already covered in SQLite. Use the database ZIP action to export these stored rows.');return;}
     setJob(null);setJobId('');setOperation('download');setError('');setNotice('Checking provider coverage and preparing missing-candle repair…');
     try{
@@ -97,6 +125,145 @@ export const AdminOptionsDatabase:React.FC<{ownerId:string;active:boolean}>=({ow
       const data=await response.json();if(!response.ok)throw new Error(data.error||'Could not start the database download.');
       setJobId(data.id);setJob(data);setNotice(`Fetching missing one-minute rows into SQLite. ZIP creation is a separate database-only action.${cycleWarning?` ${cycleWarning}`:''}`);
     }catch(e){setOperation('');setNotice('');setError(e instanceof TypeError&&e.message==='Failed to fetch'?'The API server could not be reached. Start the project server, then retry; no repair job was started.':e instanceof Error?e.message:'Could not start the database download.');}
+  };
+  const runYearDownload=async(resume=false)=>{
+    if(yearBatchBusy||ongoing)return;
+    let batch:YearBatch;
+    const matches=yearBatch&&yearBatch.year===year&&yearBatch.symbol===symbol&&yearBatch.cycle===cycle&&yearBatch.expiryStep===expiryStep&&
+      yearBatch.offsetBelow===offsetBelow&&yearBatch.offsetAbove===offsetAbove;
+    if(resume&&matches){
+      batch={...yearBatch,status:'running',updatedAt:Date.now(),months:yearBatch.months.map(item=>item.status==='failed'||item.status==='partial'||(item.status==='running'&&!item.jobId)?{...item,status:'pending',attempts:0,jobId:undefined}:item)};
+    }else{
+      batch={year,symbol,cycle,expiryStep,offsetBelow,offsetAbove,status:'running',updatedAt:Date.now(),
+        months:Array.from({length:12},(_,month)=>({month,status:'pending' as const,attempts:0}))};
+    }
+    saveYearBatch(batch);setYearBatchBusy(true);setOperation('download');setError('');setNotice(`${batch.symbol} ${batch.year}: starting sequential monthly collection.`);
+    const saveMonth=(index:number,patch:Partial<YearBatchMonth>)=>{
+      batch={...batch,updatedAt:Date.now(),months:batch.months.map((item,i)=>i===index?{...item,...patch}:item)};saveYearBatch(batch);
+    };
+    const requestJson=async(url:string,init?:RequestInit)=>{
+      const response=await fetch(url,{credentials:'same-origin',...init});
+      const data=await response.json().catch(()=>({}));
+      if(!response.ok)throw new Error(data.error||`Request failed (${response.status}).`);
+      return data;
+    };
+    const waitForJob=async(id:string)=>{
+      for(;;){
+        const data=await requestJson(`/api/admin/market-data/export-jobs/${encodeURIComponent(id)}`);
+        setJob(data);setJobId(id);
+        if(['complete','failed','cancelled','downloaded'].includes(data.status))return data;
+        await new Promise(resolve=>window.setTimeout(resolve,1800));
+      }
+    };
+    const markMonth=(index:number,status:YearBatchMonth['status'],extra:Partial<YearBatchMonth>={})=>saveMonth(index,{status,...extra});
+    let pausedForProvider=false;
+    let pauseNotice='';
+    try{
+      for(let index=0;index<batch.months.length;index++){
+        let item=batch.months[index];
+        if(item.status==='complete'||item.status==='skipped')continue;
+        const from=monthStart(batch.year,item.month),to=monthEnd(batch.year,item.month);
+        setNotice(`${batch.symbol} ${batch.year}: checking ${months[item.month]} coverage.`);
+        if(item.status==='running'&&item.jobId){
+          try{
+            const existing=await waitForJob(item.jobId);
+            if(existing.status==='complete'){
+              markMonth(index,'complete',{error:undefined});
+              continue;
+            }
+            if(existing.status==='cancelled'){
+              markMonth(index,'pending',{jobId:undefined,error:'Cancelled by operator; resume to continue.'});
+              batch={...batch,status:'paused',updatedAt:Date.now()};saveYearBatch(batch);
+              setNotice(`${months[item.month]} ${batch.year} was cancelled. Resume the saved batch to continue.`);
+              return;
+            }
+            item={...item,status:'failed',error:existing.error||`Monthly job ${existing.status}.`};
+            if(/SQLite still lacks \d+ expected one-minute candle/i.test(item.error||'')){
+              markMonth(index,'partial',{error:item.error});
+              setNotice(`${months[item.month]} ${batch.year} has real candles plus recorded gaps. Continuing to the next month.`);
+              continue;
+            }
+            markMonth(index,'failed',{error:item.error});
+          }catch{/* The persistent job can be resumed after connectivity returns. */
+            batch={...batch,status:'paused',updatedAt:Date.now()};saveYearBatch(batch);
+            setNotice(`${months[item.month]} ${batch.year} job is still saved. Resume the batch when the server connection is available.`);
+            return;
+          }
+        }
+        let finished=false;
+        for(let attempt=(item.attempts||0)+1;attempt<=2&&!finished;attempt++){
+          markMonth(index,'running',{attempts:attempt,jobId:undefined,error:undefined});
+          try{
+            const query=new URLSearchParams({symbol:batch.symbol,year:String(batch.year),month:String(item.month+1),interval:'1m',cycle:batch.cycle,
+              expiryStep:String(batch.expiryStep),offsetBelow:String(batch.offsetBelow),offsetAbove:String(batch.offsetAbove)});
+            const existing=await requestJson(`/api/admin/market-data/dhan-options/database?${query}`);
+            if(existing.database?.quickCheck!=='ok'||Number(existing.database?.invalidRows||0)>0)throw new Error('SQLite health check did not pass. No provider download was submitted.');
+            if((existing.calendarUnknownDates||[]).length)throw new Error(`Exchange calendar is unverified for ${(existing.calendarUnknownDates as string[]).slice(0,5).join(', ')}.`);
+            const unsupported=new Set<string>(existing.cycleUnavailableDates||[]);
+            const sessions=(existing.sessionDates||[]).filter((date:string)=>!unsupported.has(date));
+            if(!sessions.length){markMonth(index,'skipped',{attempts:attempt,error:'No verified eligible exchange sessions for this expiry cycle.'});finished=true;continue;}
+            const expectedSeries=(batch.offsetBelow+batch.offsetAbove+1)*2;
+            const audits=(existing.minuteAudit||[]).filter((row:any)=>sessions.includes(row.date));
+            const full=sessions.every((date:string)=>Number(existing.days?.find((day:any)=>day.date===date)?.series||0)>=expectedSeries)&&
+              audits.length===sessions.length&&audits.every((row:any)=>Number(row.missingCommonMinuteCount||0)===0&&Number(row.missingSeriesCandles||0)===0);
+            if(full){markMonth(index,'skipped',{attempts:attempt,error:'Already complete in SQLite.'});finished=true;continue;}
+            const body={symbol:batch.symbol,startDate:from,endDate:to,interval:'1m',cycle:batch.cycle,expiryStep:batch.expiryStep,mode:'HYBRID',
+              optionTypes:['CE','PE'],offsetBelow:batch.offsetBelow,offsetAbove:batch.offsetAbove};
+            const feasibility=await requestJson('/api/admin/market-data/dhan-options/feasibility',{
+              method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+            if(!feasibility.canDownload){
+              const providerReason=[feasibility.spotCacheError,feasibility.probes?.rollingApi?.message,feasibility.probes?.activeContract?.message,
+                ...(feasibility.warnings||[])].find((value:any)=>typeof value==='string'&&value.trim());
+              throw new Error(`No eligible provider for ${months[item.month]} ${batch.year}. ${providerReason||'Feasibility returned no downloadable source.'}`);
+            }
+            const created=await requestJson('/api/admin/market-data/dhan-options/jobs',{
+              method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,allowPartial:true,databaseOnly:true,feasibilityFingerprint:feasibility.requestFingerprint})});
+            saveMonth(index,{status:'running',attempts:attempt,jobId:created.id,error:undefined});setJobId(created.id);setJob(created);
+            setNotice(`${batch.symbol} ${batch.year}: downloading ${months[item.month]} (month ${item.month+1}/12, attempt ${attempt}/2).`);
+            const completed=await waitForJob(created.id);
+            if(completed.status==='complete'){
+              markMonth(index,'complete',{jobId:completed.id,error:undefined});finished=true;
+            }else{
+              if(completed.status==='cancelled'){
+                markMonth(index,'pending',{jobId:undefined,error:'Cancelled by operator; resume to continue.'});
+                pausedForProvider=true;pauseNotice=`${months[item.month]} ${batch.year} was cancelled. Completed months remain stored; resume the batch to continue.`;finished=true;
+                break;
+              }
+              const message=completed.error||`Monthly job ended with status ${completed.status}.`;
+              item={...item,attempts:attempt,error:message,status:'failed',jobId:completed.id};
+              if(/SQLite still lacks \d+ expected one-minute candle/i.test(message)){
+                markMonth(index,'partial',{jobId:completed.id,error:message});item={...item,status:'partial'};finished=true;
+              }else{
+                markMonth(index,'failed',{jobId:completed.id,error:message});
+              }
+              if(/token.{0,30}(expired|invalid)|access token|Dhan rejected|authentication|unauthori[sz]ed|\b40[13]\b|EAI_|ENOTFOUND|DNS|ECONN|ETIMEDOUT|network|failed to fetch|fetch failed/i.test(message)){
+                pausedForProvider=true;pauseNotice=`${months[item.month]} ${batch.year} stopped on a Dhan/network error. Completed months remain stored; fix the feed, then resume.`;finished=true;
+              }
+            }
+          }catch(reason){
+            const message=reason instanceof Error?reason.message:'Monthly download failed.';
+            markMonth(index,'failed',{attempts:attempt,error:message});item={...item,attempts:attempt,error:message,status:'failed'};
+            if(/token.{0,30}(expired|invalid)|access token|Dhan rejected|authentication|unauthori[sz]ed|\b40[13]\b|EAI_|ENOTFOUND|DNS|ECONN|ETIMEDOUT|network|failed to fetch|fetch failed/i.test(message)){
+              pausedForProvider=true;pauseNotice=`${months[item.month]} ${batch.year} stopped on a Dhan/network error. Completed months remain stored; fix the feed, then resume.`;finished=true;
+            }
+          }
+          if(!finished&&attempt<2)await new Promise(resolve=>window.setTimeout(resolve,2500));
+        }
+        if(pausedForProvider){
+          setNotice(pauseNotice||`${months[item.month]} ${batch.year} paused. Completed months remain stored; resume after fixing the issue.`);
+          break;
+        }
+        if(batch.months[index].status==='failed')setNotice(`${months[item.month]} ${batch.year} did not complete after retry. Continuing with the next month; failed months can be retried later.`);
+      }
+      const hasUnfinished=batch.months.some(item=>item.status==='pending'||item.status==='running');
+      const partialCount=batch.months.filter(item=>item.status==='partial').length;
+      const failedCount=batch.months.filter(item=>item.status==='failed').length;
+      batch={...batch,status:hasUnfinished?'paused':'finished',updatedAt:Date.now()};saveYearBatch(batch);
+      if(!hasUnfinished){setNotice(`${batch.symbol} ${batch.year} monthly batch finished: ${partialCount} partial month(s), ${failedCount} blocked month(s). Review exact gaps before treating the year as complete.`);}
+    }catch(reason){
+      const message=reason instanceof Error?reason.message:'Year download paused unexpectedly.';
+      batch={...batch,status:'paused',updatedAt:Date.now()};saveYearBatch(batch);setError(message);setNotice('The batch is saved. Resume it after correcting the issue.');
+    }finally{setYearBatchBusy(false);setOperation('');void refresh();}
   };
   const beginArchive=async()=>{
     if(!rangeStart||!rangeEnd||rangeStart>rangeEnd)return;
@@ -130,6 +297,9 @@ export const AdminOptionsDatabase:React.FC<{ownerId:string;active:boolean}>=({ow
   const monthComplete=monthDays.filter(d=>{const date=`${year}-${String(month+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;return (dayMap.get(date) as any)?.status==='complete'&&!exactGapDates.has(date);}).length;
   const percent=Math.round(monthComplete*100/dayCount);
   const ongoing=['queued','running'].includes(job?.status);
+  const matchingYearBatch=Boolean(yearBatch&&yearBatch.year===year&&yearBatch.symbol===symbol&&yearBatch.cycle===cycle&&
+    yearBatch.expiryStep===expiryStep&&yearBatch.offsetBelow===offsetBelow&&yearBatch.offsetAbove===offsetAbove);
+  const yearBatchNeedsResume=Boolean(yearBatch?.months.some(item=>item.status==='pending'||item.status==='running'||item.status==='failed'||item.status==='partial'));
   const downloadPct=job?.total?Math.round(job.progress*100/job.total):0;
   const minuteAudit:any[]=coverage?.minuteAudit||[];
   const regularSessionCount=minuteAudit.filter(row=>row.kind==='regular').length;
@@ -151,7 +321,19 @@ export const AdminOptionsDatabase:React.FC<{ownerId:string;active:boolean}>=({ow
         <label className="text-xs font-semibold text-slate-400">Strikes below ATM<input type="number" min="0" max="10" value={offsetBelow} onChange={e=>setOffsetBelow(Math.max(0,Math.min(10,Number(e.target.value)||0)))} className="mt-1 h-10 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-white"/></label>
         <label className="text-xs font-semibold text-slate-400">Strikes above ATM<input type="number" min="0" max="10" value={offsetAbove} onChange={e=>setOffsetAbove(Math.max(0,Math.min(10,Number(e.target.value)||0)))} className="mt-1 h-10 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-white"/></label>
       </div>
+      <p className="mt-3 rounded-lg border border-indigo-900/70 bg-indigo-950/30 p-3 text-xs text-indigo-100">Weekly mode keeps the nearest/next weekly window and uses the month-end contract when it fills that window (27 October 2026 is the NIFTY month-end expiry). After that expiry it resumes the next weekly contract. Monthly mode collects month-end expiries only.</p>
       <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-slate-400"><span className="rounded-full border border-cyan-900 bg-cyan-950/50 px-3 py-1 text-cyan-200">Target: {offsetBelow+offsetAbove+1} offsets × CE/PE = {(offsetBelow+offsetAbove+1)*2} series/day · ATM ±10 max</span><span className="rounded-full border border-amber-900 bg-amber-950/40 px-3 py-1 text-amber-200">Dhan rolling data supports ATM ±10; this workspace tracks that scope.</span></div>
+    </section>
+
+    <section className="rounded-2xl border border-cyan-900/70 bg-cyan-950/20 p-4 lg:p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div><p className="text-xs font-bold uppercase tracking-[.15em] text-cyan-300">Sequential year download</p><h2 className="mt-1 text-lg font-bold">{symbol} options · {year}</h2><p className="mt-1 max-w-3xl text-xs text-slate-300">Processes January through December as separate persistent monthly jobs. Each month checks SQLite first, runs provider feasibility, retries transient errors once, verifies stored timestamps, and continues past coverage gaps. Progress is saved in this browser so you can resume after a page refresh.</p><p className="mt-1 text-[11px] text-slate-400">Scope: {cycle.toLowerCase()} / {expiryStep?'next':'nearest'} expiry, ATM −{offsetBelow} to +{offsetAbove}, CE + PE. A failing Dhan token or network pauses the batch to avoid repeating a feed outage.</p></div>
+        <div className="flex flex-wrap gap-2">
+          <button onClick={()=>void runYearDownload(false)} disabled={yearBatchBusy||ongoing||busy||Boolean(operation)} className="inline-flex h-10 items-center gap-2 rounded-lg bg-cyan-400 px-4 text-sm font-bold text-slate-950 disabled:opacity-45"><Download className="h-4 w-4"/>{yearBatchBusy?'Running monthly jobs…':`Download full ${year}`}</button>
+          {yearBatch&&matchingYearBatch&&yearBatchNeedsResume&&<button onClick={()=>void runYearDownload(true)} disabled={yearBatchBusy||ongoing||busy||Boolean(operation)} className="h-10 rounded-lg border border-cyan-700 px-4 text-sm font-bold text-cyan-100 disabled:opacity-45">Resume saved batch ({yearBatch.year})</button>}
+        </div>
+      </div>
+      {yearBatch&&<div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3"><div className="flex flex-wrap justify-between gap-2 text-xs"><strong>{yearBatch.symbol} {yearBatch.year} batch · {yearBatch.status}</strong><span>{yearBatch.months.filter(item=>item.status==='complete'||item.status==='skipped').length}/12 fully covered · {yearBatch.months.filter(item=>item.status==='partial').length} partial · {yearBatch.months.filter(item=>item.status==='failed').length} blocked</span></div><div className="mt-2 grid grid-cols-3 gap-1 sm:grid-cols-6 lg:grid-cols-12">{yearBatch.months.map(item=><div key={item.month} title={item.error||`${months[item.month]}: ${item.status}`} className={`rounded px-2 py-1 text-center text-[10px] ${item.status==='complete'||item.status==='skipped'?'bg-emerald-950 text-emerald-200':item.status==='running'?'bg-cyan-900 text-cyan-100':item.status==='partial'?'bg-amber-950 text-amber-200':item.status==='failed'?'bg-rose-950 text-rose-200':'bg-slate-800 text-slate-400'}`}>{months[item.month].slice(0,3)} · {item.status}</div>)}</div><p className="mt-2 text-[11px] text-slate-500">Partial months retain genuine rows and exact gaps in SQLite; they are not labeled full coverage. Resume retries partial/blocked months and continues pending months.</p></div>}
     </section>
 
     <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
@@ -159,7 +341,7 @@ export const AdminOptionsDatabase:React.FC<{ownerId:string;active:boolean}>=({ow
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4"><div className="text-xs text-slate-400">Calendar full-series days</div><strong className="mt-1 block text-2xl tabular-nums">{monthComplete}<span className="text-sm text-slate-500"> / {dayCount}</span></strong><span className="text-[11px] text-slate-500">{percent}% of calendar days in selected month</span></div>
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4"><div className="text-xs text-slate-400">Data range in database</div><strong className="mt-1 block text-sm">{coverage?.database?.firstTime?.slice(0,10)||'No rows'}{coverage?.database?.lastTime?` → ${coverage.database.lastTime.slice(0,10)}`:''}</strong><span className="text-[11px] text-slate-500">Current index and interval</span></div>
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4"><div className="text-xs text-slate-400">Data health</div><strong className={`mt-1 flex items-center gap-1.5 text-sm ${coverage?.database?.quickCheck==='ok'&&!coverage?.database?.invalidRows?'text-emerald-300':'text-amber-300'}`}>{coverage?.database?.quickCheck==='ok'&&!coverage?.database?.invalidRows?<ShieldCheck className="h-4 w-4"/>:<TriangleAlert className="h-4 w-4"/>}{coverage?.database?.quickCheck==='ok'?'SQLite readable':'Check required'} · {Number(coverage?.database?.invalidRows||0)} invalid</strong><span className="text-[11px] text-slate-500">Conflicts this month: {Number(coverage?.database?.conflictsInRange||0).toLocaleString()}</span></div>
-      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4"><div className="text-xs text-slate-400">Source & identity checks</div><strong className="mt-1 block text-sm">{Number(coverage?.database?.sources||0)} sources · {Number(coverage?.database?.jobs||0)} jobs</strong><span className="text-[11px] text-slate-500">Unresolved rolling/expiry rows: {Number(coverage?.database?.unresolvedRows||0).toLocaleString()}</span><span className="mt-1 block text-[11px] text-amber-200">Provider retry ledger: {Number(coverage?.unresolvedGapCount||0).toLocaleString()} unresolved timestamps</span></div>
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4"><div className="text-xs text-slate-400">Source & identity checks</div><strong className="mt-1 block text-sm">{Number(coverage?.database?.sources||0)} sources · {Number(coverage?.database?.jobs||0)} jobs</strong><span className="text-[11px] text-slate-500">Unresolved rolling/expiry rows: {Number(coverage?.database?.unresolvedRows||0).toLocaleString()}</span><span className="mt-1 block text-[11px] text-amber-200">Rows ignored for an expiry-label mismatch: {Number(coverage?.rowsExcludedForExpiryMismatch||0).toLocaleString()}</span><span className="mt-1 block text-[11px] text-amber-200">Provider retry ledger: {Number(coverage?.unresolvedGapCount||0).toLocaleString()} unresolved timestamps</span></div>
     </section>
 
     <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 lg:p-5">
@@ -183,7 +365,7 @@ export const AdminOptionsDatabase:React.FC<{ownerId:string;active:boolean}>=({ow
         <button onClick={()=>void deleteSelectedData()} disabled={Boolean(operation)||busy||rangeStart>rangeEnd||!rangeStart||!rangeEnd} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-rose-700 px-4 text-sm font-bold text-rose-200 hover:bg-rose-950/40 disabled:opacity-45"><Trash2 className="h-4 w-4"/>Delete selected database data</button>
       </div>
       <p className="mt-2 text-xs text-slate-400">Fetch checks SQLite coverage and adds missing one-minute rows. Create ZIP reads stored rows only and never contacts Dhan.</p>
-      <p className="mt-3 text-xs text-slate-500">Monthly download checks provider eligibility, then persists one server-side job. The requested rolling expiry is resolved per trading session: nearest expiry (or next expiry when selected), then rolls to the next expiry after expiry day. Dhan documents rolling options history for the latest five years; older dates such as 2017 will be marked unavailable by this provider. Historical expiry calendars or provider gaps can also leave dates partial.</p>
+      <p className="mt-3 text-xs text-slate-500">Each fetch checks provider eligibility, then persists one server-side job. Weekly and monthly cycles are fetched separately; each rolls to the next expiry in that cycle after expiry day. Dhan rolling history is available for approximately the latest five years; provider gaps or incomplete responses remain visible and are never filled with generated candles.</p>
     {minuteAudit.length>0&&<details className={`rounded-xl border p-3 ${(missingCommonMinutes||missingSeriesCandles)?'border-amber-800 bg-amber-950/30':'border-emerald-900 bg-emerald-950/20'}`}><summary className="cursor-pointer text-sm font-bold">Minute completeness analyzer ({sessionsWithGaps} sessions, {missingCommonMinutes} common gaps)</summary><div className="pt-3"><p className="mt-1 text-sm text-slate-300">Checks {regularSessionCount} regular sessions and {specialSessionCount} special sessions using the effective-dated exchange F&amp;O timetable, across the selected {offsetBelow+offsetAbove+1} offsets and CE/PE.</p><p className="mt-2 text-sm">{sessionsWithGaps} of {minuteAudit.length} sessions have {missingCommonMinutes} timestamps absent across every selected series and {missingSeriesCandles} expected series candles missing overall. It also found {minuteAudit.reduce((n,row)=>n+Number(row.unresolvedSeriesRows||0),0).toLocaleString()} stored rows without a verified exact-contract identity.</p>{minuteAudit.filter(row=>row.missingCommonMinuteCount>0||row.missingSeriesCandles>0||row.unresolvedSeriesRows>0).map(row=><details key={row.date} className="mt-2 text-xs text-amber-200"><summary className="cursor-pointer">{row.date} ? {row.kind} ? {row.expectedMinutes} expected minutes: {row.missingCommonMinuteCount} common gaps; {row.partialMinuteCount} partial minutes; {row.missingSeriesCandles} missing series candles; {Number(row.unresolvedSeriesRows||0)} unresolved rows</summary><p className="mt-1">Common gaps: {row.missingCommonTimes.join(', ')||'none'}</p><p>Partial minutes: {row.partialTimes.join(', ')||'none'}</p>{(row.missingBySeries||[]).length>0&&<details className="mt-2 rounded border border-amber-900/70 p-2"><summary>Exact missing series and timestamps ({row.missingSeriesCandles})</summary><div className="mt-2 grid gap-1 sm:grid-cols-2">{row.missingBySeries.map((gap:any)=><div key={gap.series} className="rounded bg-slate-950/50 p-2"><strong>{gap.series}</strong> ? {gap.missingCount} missing<p className="mt-1 break-words text-slate-400">{gap.missingTimes.join(', ')}</p>{gap.reportedGapCount>0&&<p className="mt-1 text-amber-200">Provider attempts recorded for {gap.reportedGapCount} timestamps; maximum retries: {gap.maxAttempts}. Last attempt: {gap.lastAttemptAt?new Date(gap.lastAttemptAt).toLocaleString():'unknown'}. {gap.reasons}</p>}</div>)}</div></details>}</details>)}</div></details>}
     </section>
 

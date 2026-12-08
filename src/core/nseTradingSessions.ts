@@ -121,6 +121,9 @@ export function getIndexOptionTradingSession(symbol:string,date:string,expiryDat
   const session=getIndexTradingSession(normalized,date);
   if(normalized==='SENSEX'||session.kind!=='regular')return session;
   let endTimeExclusive=session.endTimeExclusive||'15:30';
+  // NSE/FAOP/74467 moved F&O close to 15:40 from 2026-08-03. NSE/FAOP/77356
+  // moved non-expiry index derivatives to 15:45 from 2026-12-07; expiring
+  // index derivatives still stop at 15:30 on their expiry session.
   if(date>='2026-08-03'&&date<'2026-12-07')endTimeExclusive='15:40';
   else if(date>='2026-12-07')endTimeExclusive=expiryDate===date?'15:30':'15:45';
   const [startHour,startMinute]=(session.startTime||'09:15').split(':').map(Number);

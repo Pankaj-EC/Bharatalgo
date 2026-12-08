@@ -4,7 +4,11 @@ export type HistoricalExpiryCycle = 'WEEKLY'|'MONTHLY'|'QUARTERLY'|'HALF_YEARLY'
 export type HistoricalIndexExpiry = {
   expiryDate: string;
   source: string;
-  /** Calendar rules identify a likely date, not a contract-master record. */
+  /** Actual listed family used by the provider for this point in a rolling window. */
+  providerCycle?: 'WEEKLY'|'MONTHLY';
+  /** Dhan rolling expiry code (1=near, 2=next) within providerCycle. */
+  providerExpiryCode?: 1|2|3;
+  /** Calendar rules are combined with Dhan's requested expiry family/code. */
   evidenceLevel: 'exchange-calendar-inference';
 };
 
@@ -12,14 +16,15 @@ const NSE_INDEXES = new Set(['NIFTY','BANKNIFTY','FINNIFTY','MIDCPNIFTY']);
 const LAST_WEEKLY_EXPIRY: Readonly<Record<string,string>> = {
   BANKNIFTY:'2024-11-13', FINNIFTY:'2024-11-19', MIDCPNIFTY:'2024-11-18',
 };
+const expiryResolutionCache=new Map<string,HistoricalIndexExpiry|null>();
 
 /**
- * Infer the expiry selected by Dhan's near/next rolling
+ * Resolve the expiry selected by Dhan's near/next rolling
  * expiry code from the published NSE index-option calendar. This deliberately
  * covers only NSE products and dates for which the session calendar is verified.
- * The returned source is persisted with each rolling candle. Calendar evidence
- * does not prove that Dhan returned this exact contract; no Security ID is
- * invented because Dhan's rolling response does not return one.
+ * The request family/code and this date are persisted with each rolling candle;
+ * Dhan's returned strike and spot complete the per-candle contract tuple. The
+ * rolling endpoint has no native Security ID, so none is invented.
  *
  * Primary rule sources: FAOP/56128, FAOP/57538, FAOP/57540, FAOP/60011,
  * FAOP/64506, FAOP/65336 (NIFTY unchanged for Jan 2025), FAOP/66938,
@@ -30,16 +35,60 @@ export function resolveNseIndexOptionExpiry(
 ): HistoricalIndexExpiry | null {
   const symbol=symbolInput.trim().toUpperCase();
   if(!NSE_INDEXES.has(symbol)||!/^\d{4}-\d{2}-\d{2}$/.test(sessionDate)||!Number.isSafeInteger(expiryStep)||(expiryStep!==0&&expiryStep!==1))return null;
+  const cacheKey=`${symbol}|${sessionDate}|${cycle}|${expiryStep}`;
+  if(expiryResolutionCache.has(cacheKey))return expiryResolutionCache.get(cacheKey)||null;
   const session=getNseTradingSession(sessionDate);
   if(!session.calendarVerified||sessionDate<'2021-01-01'||session.kind==='holiday'||session.kind==='weekend')return null;
-  const candidates=cycle==='WEEKLY'?weeklyExpiries(sessionDate,symbol)
-    :cycle==='MONTHLY'?monthlyExpiries(sessionDate,symbol)
+  const weekly=weeklyExpiries(sessionDate,symbol);
+  const monthly=monthlyExpiries(sessionDate,symbol);
+  // A strategy's weekly window follows the nearest/next listed expiry. On the
+  // month-end week, the monthly contract occupies that week's expiry slot even
+  // though NSE does not list it as a separate weekly series. Keep monthly mode
+  // strictly month-end-only.
+  const weeklyWindow=weekly.length?[...new Set([...weekly,...monthly])].sort():[];
+  const candidates=cycle==='WEEKLY'?weeklyWindow
+    :cycle==='MONTHLY'?monthly
       :cycle==='QUARTERLY'?longDatedExpiries(sessionDate,symbol,'QUARTERLY')
         :cycle==='HALF_YEARLY'?longDatedExpiries(sessionDate,symbol,'HALF_YEARLY'):[];
   const expiryDate=candidates[expiryStep];
   if(!expiryDate)return null;
+  const providerCycle:HistoricalIndexExpiry['providerCycle']=cycle==='WEEKLY'
+    ?monthly.includes(expiryDate)?'MONTHLY':'WEEKLY'
+    :cycle==='MONTHLY'?'MONTHLY':undefined;
+  // Dhan's WEEK sequence includes a month-end expiry when it falls in the
+  // weekly window. Therefore a weekly step after that date uses WEEK code 2,
+  // even though the month-end contract itself is requested with MONTH code 1.
+  const providerCandidates=providerCycle==='MONTHLY'?monthly:providerCycle==='WEEKLY'?weeklyWindow:[];
+  const providerIndex=providerCandidates.indexOf(expiryDate);
+  const providerExpiryCode=providerIndex>=0&&providerIndex<3?(providerIndex+1) as 1|2|3:undefined;
   const source=`NSE_CALENDAR_INFERENCE_V1:${symbol}:${cycle}:${expiryStep}:${expiryDate}`;
-  return {expiryDate,source,evidenceLevel:'exchange-calendar-inference'};
+  const resolved={expiryDate,source,providerCycle,providerExpiryCode,evidenceLevel:'exchange-calendar-inference'} as const;
+  expiryResolutionCache.set(cacheKey,resolved);
+  return resolved;
+}
+
+export type DhanRollingIdentityInput={
+  sessionDate:string;symbol:string;cycle:'WEEKLY'|'MONTHLY';expiryStep:0|1;optionType:'CE'|'PE';atmOffset:number;
+};
+
+/**
+ * Build a reproducible identity for a real Dhan rolling-option candle. Dhan
+ * returns the actual strike and spot per candle, while the requested expiry
+ * family/code and the verified NSE calendar resolve its concrete expiry.
+ * This is a composite contract identity, not a fabricated Dhan Security ID.
+ */
+export function dhanRollingContractIdentity(input:DhanRollingIdentityInput):string|null{
+  const resolved=resolveNseIndexOptionExpiry(input.sessionDate,input.symbol,input.cycle,input.expiryStep);
+  if(!resolved?.providerCycle||!resolved.providerExpiryCode)return null;
+  return `DHAN_ROLLING_CONTRACT_V1:${resolved.source}:PROVIDER_${resolved.providerCycle}_${resolved.providerExpiryCode}:${input.cycle}:${input.expiryStep}:${input.optionType}:${input.atmOffset}`;
+}
+
+export function isVerifiedDhanRollingContractIdentity(input:DhanRollingIdentityInput&{
+  expiryDate:string;providerContractId?:string|null;
+}):boolean{
+  const resolved=resolveNseIndexOptionExpiry(input.sessionDate,input.symbol,input.cycle,input.expiryStep);
+  const expected=dhanRollingContractIdentity(input);
+  return Boolean(resolved&&expected&&resolved.expiryDate===input.expiryDate&&input.providerContractId===expected);
 }
 
 function monthlyExpiries(sessionDate:string,symbol:string):string[]{

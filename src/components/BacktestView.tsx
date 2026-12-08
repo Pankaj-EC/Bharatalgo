@@ -399,6 +399,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
     let adminActivityEventId:string|undefined;
     let adminActivityStatus:'complete'|'failed'|'cancelled'='failed';
     let adminActivityDetails:Record<string,unknown>={symbol:activeStrat.symbol,interval:runInterval,startDate:algoParams.startDate,endDate:algoParams.endDate};
+    let dataRunWarnings:string[]=[];
 
     try {
       if(isAdmin){
@@ -526,12 +527,27 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
         const missingRanges = Array.isArray(fnoData.missingRanges) ? fnoData.missingRanges as Array<{
           from: string; to: string; legIds: string[]; bars: number;
         }> : [];
-        if (commonTimestampCount !== evaluatedCandles.length) {
-          const shown = missingRanges.slice(0, 5).map((range) => `${range.from} to ${range.to} (${range.legIds.join(', ')})`);
+        const unavailableBars = evaluatedCandles.length - commonTimestampCount;
+        if (unavailableBars > 0) {
+          const shown = missingRanges.slice(0, 12).map((range) => `${range.from} to ${range.to} (${range.legIds.join(', ')})`);
           const remainder = missingRanges.length > shown.length ? `; plus ${missingRanges.length - shown.length} more gaps` : '';
-          const details = shown.length ? ` Missing: ${shown.join('; ')}${remainder}.` : '';
-          throw new Error(`Real option history covers only ${commonTimestampCount}/${evaluatedCandles.length} requested timestamps. No backtest was run.${details}`);
+          const detail = shown.length ? ` Missing option intervals: ${shown.join('; ')}${remainder}.` : '';
+          dataRunWarnings.push(`Skipped ${unavailableBars} timestamp(s) without genuine candles for every option leg.${detail}`);
+          evaluatedCandles = evaluatedCandles.filter((candle) =>
+            optionLegIds.every((legId) => optionTimestampsByLeg.get(legId)?.has(candle.timestamp))
+          );
         }
+        const spotMissingRanges = Array.isArray(fnoData.spotMissingRanges) ? fnoData.spotMissingRanges as Array<{
+          from: string; to: string; bars: number;
+        }> : [];
+        if (spotMissingRanges.length) {
+          const shown = spotMissingRanges.slice(0, 12).map((range) => `${range.from} to ${range.to} (${range.bars} candle(s) missing)`);
+          const remainder = spotMissingRanges.length > shown.length ? `; plus ${spotMissingRanges.length - shown.length} more gaps` : '';
+          const coverage = fnoData.coverage || {};
+          dataRunWarnings.push(`Underlying history has ${Number(coverage.storedSpotBars || 0)}/${Number(coverage.expectedSpotBars || 0)} expected one-minute candles. Missing intervals: ${shown.join('; ')}${remainder}. No candles were fabricated.`);
+        }
+        const apiWarnings = Array.isArray(fnoData.dataWarnings) ? fnoData.dataWarnings.map(String) : [];
+        dataRunWarnings.push(...apiWarnings);
       }
 
       setCandleCount(evaluatedCandles.length);
@@ -568,7 +584,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ initialStrategy, onD
 
       const runNotices = [response.wasClamped
         ? `Requested date range exceeded the available market-data history window. Clamped to ${response.maxAllowed.toUpperCase()}.`
-        : null].filter(Boolean);
+        : null, ...dataRunWarnings].filter(Boolean);
       setClampNotice(runNotices.join(' '));
 
       updateAdminPhase('Running strategy simulation in a background worker',{phase:'Simulation',bars:evaluatedCandles.length});

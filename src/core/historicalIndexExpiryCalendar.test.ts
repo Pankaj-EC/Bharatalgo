@@ -1,16 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveNseIndexOptionExpiry } from './historicalIndexExpiryCalendar';
+import { dhanRollingContractIdentity, isVerifiedDhanRollingContractIdentity, resolveNseIndexOptionExpiry } from './historicalIndexExpiryCalendar';
 
 test('NIFTY rolling weekly and monthly expiry resolve to the holiday-adjusted concrete contract',()=>{
   assert.equal(resolveNseIndexOptionExpiry('2026-11-02','NIFTY','WEEKLY',0)?.expiryDate,'2026-11-03');
   assert.deepEqual(resolveNseIndexOptionExpiry('2026-11-05','NIFTY','WEEKLY',0),
-    {expiryDate:'2026-11-09',source:'NSE_CALENDAR_INFERENCE_V1:NIFTY:WEEKLY:0:2026-11-09',evidenceLevel:'exchange-calendar-inference'});
+    {expiryDate:'2026-11-09',source:'NSE_CALENDAR_INFERENCE_V1:NIFTY:WEEKLY:0:2026-11-09',providerCycle:'WEEKLY',providerExpiryCode:1,evidenceLevel:'exchange-calendar-inference'});
   assert.equal(resolveNseIndexOptionExpiry('2026-11-05','NIFTY','WEEKLY',1)?.expiryDate,'2026-11-17');
+  assert.equal(resolveNseIndexOptionExpiry('2026-11-05','NIFTY','WEEKLY',1)?.providerExpiryCode,2);
   assert.equal(resolveNseIndexOptionExpiry('2026-11-05','NIFTY','MONTHLY',0)?.expiryDate,'2026-11-23');
   assert.equal(resolveNseIndexOptionExpiry('2026-11-05','NIFTY','MONTHLY',1)?.expiryDate,'2026-12-29');
-  assert.equal(resolveNseIndexOptionExpiry('2026-11-23','NIFTY','WEEKLY',0)?.expiryDate,'2026-12-01',
-    'the monthly expiry week is excluded from the separate weekly listing');
+  assert.equal(resolveNseIndexOptionExpiry('2026-11-23','NIFTY','WEEKLY',0)?.expiryDate,'2026-11-23',
+    'the month-end contract occupies the nearest weekly rolling window');
+  assert.equal(resolveNseIndexOptionExpiry('2026-11-23','NIFTY','WEEKLY',0)?.providerCycle,'MONTHLY');
+  assert.equal(resolveNseIndexOptionExpiry('2026-11-23','NIFTY','WEEKLY',1)?.expiryDate,'2026-12-01');
+  assert.equal(resolveNseIndexOptionExpiry('2026-11-23','NIFTY','WEEKLY',1)?.providerExpiryCode,2,
+    'Dhan WEEK code 1 is occupied by the expiring month-end contract on Nov 23');
+  assert.equal(resolveNseIndexOptionExpiry('2026-10-21','NIFTY','WEEKLY',0)?.expiryDate,'2026-10-27');
+  assert.equal(resolveNseIndexOptionExpiry('2026-10-21','NIFTY','WEEKLY',0)?.providerCycle,'MONTHLY');
+  assert.equal(resolveNseIndexOptionExpiry('2026-10-21','NIFTY','WEEKLY',0)?.providerExpiryCode,1);
+  assert.equal(resolveNseIndexOptionExpiry('2026-10-21','NIFTY','WEEKLY',1)?.expiryDate,'2026-11-03');
+  assert.equal(resolveNseIndexOptionExpiry('2026-10-21','NIFTY','WEEKLY',1)?.providerCycle,'WEEKLY');
+  assert.equal(resolveNseIndexOptionExpiry('2026-10-21','NIFTY','WEEKLY',1)?.providerExpiryCode,2,
+    'Dhan WEEK code 1 is occupied by the Oct 27 monthly expiry');
+  assert.equal(resolveNseIndexOptionExpiry('2026-10-21','NIFTY','MONTHLY',0)?.expiryDate,'2026-10-27');
+  assert.equal(resolveNseIndexOptionExpiry('2026-10-28','NIFTY','MONTHLY',0)?.expiryDate,'2026-11-23');
+});
+
+test('monthly-only selections keep a concrete monthly provider identity after the expiry rolls',()=>{
+  const resolved=resolveNseIndexOptionExpiry('2026-11-25','NIFTY','MONTHLY',0);
+  assert.equal(resolved?.expiryDate,'2026-12-29');
+  assert.equal(resolved?.providerCycle,'MONTHLY');
+  assert.equal(resolved?.providerExpiryCode,1);
+  const providerContractId=dhanRollingContractIdentity({sessionDate:'2026-11-25',symbol:'NIFTY',cycle:'MONTHLY',
+    expiryStep:0,optionType:'CE',atmOffset:-2});
+  assert.equal(providerContractId,
+    'DHAN_ROLLING_CONTRACT_V1:NSE_CALENDAR_INFERENCE_V1:NIFTY:MONTHLY:0:2026-12-29:PROVIDER_MONTHLY_1:MONTHLY:0:CE:-2');
+  assert.equal(isVerifiedDhanRollingContractIdentity({sessionDate:'2026-11-25',symbol:'NIFTY',cycle:'MONTHLY',
+    expiryStep:0,optionType:'CE',atmOffset:-2,expiryDate:'2026-12-29',providerContractId}),true);
+  assert.equal(isVerifiedDhanRollingContractIdentity({sessionDate:'2026-11-25',symbol:'NIFTY',cycle:'MONTHLY',
+    expiryStep:0,optionType:'CE',atmOffset:-2,expiryDate:'2026-12-01',providerContractId}),false);
 });
 
 test('NIFTY keeps Thursday expiries through August 2025 and changes to Tuesday from September',()=>{

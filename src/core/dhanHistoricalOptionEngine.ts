@@ -71,7 +71,7 @@ export function buildDhanRollingOptionRows(input: {
   candles: Candle[]; underlying: string; optionType: DhanOptionSide; requestedOffset: number;
   spotByTimestamp: Map<number, number>; strikeInterval: number; interval: string; jobId: string;
   cycle: 'WEEKLY'|'MONTHLY'; contracts?: DhanOptionContract[]; expiryStep?: 0|1;
-  expiryForTimestamp?: (timestamp:number)=>{expiryDate:string;source:string}|null;
+  expiryForTimestamp?: (timestamp:number)=>{expiryDate:string;source:string;providerCycle?:'WEEKLY'|'MONTHLY';providerExpiryCode?:1|2|3}|null;
 }): DhanHistoricalOptionRow[] {
   return buildDhanRollingOptionRowsWithDiagnostics(input).rows;
 }
@@ -80,7 +80,7 @@ export function buildDhanRollingOptionRowsWithDiagnostics(input: {
   candles: Candle[]; underlying: string; optionType: DhanOptionSide; requestedOffset: number;
   spotByTimestamp: Map<number, number>; strikeInterval: number; interval: string; jobId: string;
   cycle: 'WEEKLY'|'MONTHLY'; contracts?: DhanOptionContract[]; expiryStep?: 0|1;
-  expiryForTimestamp?: (timestamp:number)=>{expiryDate:string;source:string}|null;
+  expiryForTimestamp?: (timestamp:number)=>{expiryDate:string;source:string;providerCycle?:'WEEKLY'|'MONTHLY';providerExpiryCode?:1|2|3}|null;
 }): {
   rows: DhanHistoricalOptionRow[];
   inputCandles: number;
@@ -108,7 +108,7 @@ export function buildDhanRollingOptionRowsWithDiagnostics(input: {
       underlyingSpot:Number(spot), dataSource:'dhan-rolling', downloadJobId:jobId,
       ...(Number.isFinite(candle.iv) && (candle.iv || 0) > 0 ? { impliedVolatilityPercent: candle.iv } : {}),
       providerContractId:expiryResolution?.evidenceLevel==='exchange-calendar-inference'
-        ? `DHAN_ROLLING_INFERRED:${expiryResolution.source}:${cycle}:${expiryStep}:${optionType}:${requestedOffset}`
+        ? `DHAN_ROLLING_CONTRACT_V1:${expiryResolution.source}:PROVIDER_${expiryResolution.providerCycle||cycle}_${expiryResolution.providerExpiryCode||'UNKNOWN'}:${cycle}:${expiryStep}:${optionType}:${requestedOffset}`
         : `DHAN_ROLLING:${cycle}:${expiryStep}:${optionType}:${requestedOffset}`,
     } satisfies DhanHistoricalOptionRow];
   });

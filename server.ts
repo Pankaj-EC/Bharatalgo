@@ -56,13 +56,14 @@ import { getOptionSnapshotCollectorConfig, optionSnapshotStatus, readOptionSnaps
 import { createOrReuseActiveExportJob, getExportJob, listRecoverableExportJobs, updateExportJob } from './src/core/adminExportJobStore';
 import { countUnmappedHistoricalOptionRows, createHistoricalOptionImport, getHistoricalOptionImport, historicalOptionArchiveStatus, listRecoverableHistoricalOptionImports, readHistoricalOptionRows, updateHistoricalOptionImport } from './src/core/historicalOptionArchiveStore';
 import { resumeHistoricalOptionImports, runHistoricalOptionImport } from './src/core/historicalOptionArchiveImporter';
-import { buildDhanOptionFeasibility, dhanFiveYearApiStart, indexOptionCycleUnavailableReason, isSupportedDhanIndexOptionSymbol, RetrievalMode } from './src/core/dhanOptionFeasibility';
+import { buildDhanOptionFeasibility, dhanFiveYearApiStart, expiryForSession, indexOptionCycleUnavailableReason, isSupportedDhanIndexOptionSymbol, RetrievalMode } from './src/core/dhanOptionFeasibility';
 import {
   getDhanOptionProbeLogs,
   getDhanOptionTaskFailures,
   getUnfinishedDhanOptionTasks,
   markOrphanedDhanOptionTasks,
   getDhanOptionDatabaseOverview,
+  isVerifiedDhanHistoricalOptionRow,
   reconcileDhanOptionDayCompleteness,
   listDhanHistoricalOptionCoverage,
   readDhanOptionContracts,
@@ -75,6 +76,7 @@ import {
   storeDhanHistoricalOptionRows,
   summarizeDhanHistoricalOptionCoverage,
   recordDhanHistoricalOptionGapBatch,
+  listDhanHistoricalOptionGaps,
   summarizeDhanHistoricalOptionGaps,
   updateDhanOptionTask,
 } from './src/core/dhanHistoricalOptionStore';
@@ -87,7 +89,7 @@ import { expiryForStoredSession, filterVerifiedOptionContractCandles, findMissin
 import { isSupportedHistoricalOptionInterval, validateHistoricalOptionBacktestRequest } from './src/core/historicalOptionRequest';
 import { listFnoOptionCoverageRanges, readFnoOptionSeries, writeFnoOptionSeries } from './src/core/fnoTimeSeriesStore';
 import { checkSqliteDatabaseFile } from './src/core/sqliteHealth';
-import { millisecondsUntilDailyLogPrune, pruneOperationalLogs } from './src/core/operationalLogRetention';
+import { pruneOperationalLogs } from './src/core/operationalLogRetention';
 import { expectedIndexOptionSessionCandles, expectedIndexSessionCandles, listIndexTradingSessions } from './src/core/nseTradingSessions';
 import { datesMissingOptionCoverage, findMissingOptionSeriesMinutes, isOptionDateCovered, isOptionRangeCovered } from './src/core/historicalOptionCoveragePlan';
 import { getPaperTradingState, listPaperTradingStates, readPaperRuntimeCandles, savePaperRuntimeCandle, savePaperTradingState, savePaperTradingStateAndHalt, setPaperEngineHalted } from './src/core/paperTradingStore';
@@ -194,9 +196,10 @@ function refreshManagedDhanEnvironment(): boolean {
 initializeDhanService();
 await bootstrapAdminFromEnvironment();
 
+const OPERATIONAL_LOG_PRUNE_INTERVAL_MS=15*60_000;
 function scheduleOperationalLogCleanup():void{
   try{pruneOperationalLogs();}catch(error){console.warn('Operational log retention cleanup failed:',error instanceof Error?error.message:'database error');}
-  const timer=setTimeout(()=>scheduleOperationalLogCleanup(),millisecondsUntilDailyLogPrune());
+  const timer=setTimeout(()=>scheduleOperationalLogCleanup(),OPERATIONAL_LOG_PRUNE_INTERVAL_MS);
   timer.unref();
 }
 scheduleOperationalLogCleanup();
@@ -1641,6 +1644,30 @@ function getFnoMissingRanges(
   return ranges;
 }
 
+function getMissingCandleRanges(
+  expectedCandles: Candle[],
+  actualTimestamps: Iterable<number>
+): Array<{ from: string; to: string; bars: number }> {
+  const actual = new Set(actualTimestamps);
+  const missing = expectedCandles.filter(candle => !actual.has(candle.timestamp));
+  const ranges: Array<{ from: string; to: string; bars: number }> = [];
+  const formatTime = (timestamp: number) => new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short',
+  }).format(new Date(timestamp));
+  for (let index = 0; index < missing.length; index++) {
+    const candle = missing[index];
+    const current = ranges[ranges.length - 1];
+    const previous = missing[index - 1];
+    if (current && previous && previous.timestamp + 60_000 === candle.timestamp) {
+      current.to = formatTime(candle.timestamp);
+      current.bars++;
+    } else {
+      ranges.push({ from: formatTime(candle.timestamp), to: formatTime(candle.timestamp), bars: 1 });
+    }
+  }
+  return ranges;
+}
+
 function tradingSessionDates(candles: Candle[]): string[] {
   return [...new Set(candles.map((candle) => candle.time.slice(0, 10)))]
     .filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date))
@@ -1688,7 +1715,10 @@ function buildDhanDownloadPlan(input:{
   const plannerStoredRows:ReturnType<typeof readDhanHistoricalOptionRows>=[];
   for(const row of input.storedRows||[]){
     if(row.expiryCycle!==cycle||(row.expiryStep??0)!==expiryStep)continue;
+    if(!isVerifiedDhanHistoricalOptionRow(row))continue;
     if(row.expiryDate.startsWith('ROLLING_')&&row.expiryDate!==`ROLLING_${cycle}_${expiryStep}`)continue;
+    const selectedExpiry=expiryForSession(row.time.slice(0,10),cycle,contracts,expiryStep,symbol);
+    if(selectedExpiry&&row.expiryDate!==selectedExpiry)continue;
     plannerStoredRows.push(row);
     const key=`${row.time.slice(0,10)}|${row.optionType}|${row.atmOffset}`;
     const timestamps=storedTimestampsBySeriesDate.get(key)||new Set<number>();timestamps.add(row.timestamp);storedTimestampsBySeriesDate.set(key,timestamps);
@@ -1872,12 +1902,7 @@ app.post('/api/market/fno-backtest-history', async (req: Request, res: Response)
       return res.status(503).json({error:'Underlying history could not be confirmed in SQLite. No option data was prepared and no backtest was run.'});
     }
     const missingSpotTimestamps=findMissingExpectedTimestamps(expectedSpotGrid.map(candle=>candle.timestamp),rawSpotCandles.map(candle=>candle.timestamp));
-    if(missingSpotTimestamps.length){
-      const expectedTimeByTimestamp=new Map(expectedSpotGrid.map(candle=>[candle.timestamp,candle.time]));
-      return res.status(422).json({error:`Underlying one-minute history is incomplete: SQLite has ${rawSpotCandles.length}/${expectedSpotGrid.length} expected session candles. No option backtest was run.`,
-        coverage:{expectedCandles:expectedSpotGrid.length,storedCandles:rawSpotCandles.length,missingCandles:missingSpotTimestamps.length},
-        missingTimestamps:missingSpotTimestamps.slice(0,200).map(timestamp=>expectedTimeByTimestamp.get(timestamp)||new Date(timestamp).toISOString())});
-    }
+    const spotMissingRanges=getMissingCandleRanges(expectedSpotGrid,rawSpotCandles.map(candle=>candle.timestamp));
     const spotCandles = aggregateMinuteCandles(rawSpotCandles, requestedInterval);
     if (!spotCandles || spotCandles.length < 2) {
       return res.status(422).json({ error: 'Fewer than two underlying candles were available for the selected dates. No option backtest was run.' });
@@ -1944,6 +1969,7 @@ app.post('/api/market/fno-backtest-history', async (req: Request, res: Response)
         storedRows = routeStoredRows.filter(row => row.optionType === leg.optionType);
         const expiryAtSession=(date:string)=>expiryForSession(date,cycle,masterContracts,expiryStep,String(symbol))||expiryForStoredSession(date,cycle,expiryStep,storedRows);
         storedRows = storedRows.filter(row => {
+          if(!isVerifiedDhanHistoricalOptionRow(row))return false;
           if ((row.expiryStep??0)!==expiryStep) return false;
           const rollingMarker=`ROLLING_${cycle}_${expiryStep}`;
           if(row.expiryDate===rollingMarker)return row.dataSource==='dhan-rolling'&&row.expiryCycle===cycle;
@@ -1952,7 +1978,7 @@ app.post('/api/market/fno-backtest-history', async (req: Request, res: Response)
         });
         const summaryOffsets = marketBasedSelection ? [...new Set(storedRows.map(row=>row.atmOffset))] : [savedOffset];
         const summary = summarizeDhanHistoricalOptionDataset({ underlying:String(symbol).toUpperCase(),from:String(startDate),to:String(endDate),
-          interval:baseInterval,offsets:summaryOffsets,optionTypes:[leg.optionType],expiryDates:[...new Set(storedRows.map(row=>row.expiryDate))] });
+          interval:baseInterval,offsets:summaryOffsets,optionTypes:[leg.optionType],expiryDates:[...new Set(storedRows.map(row=>row.expiryDate))],validatedOnly:true });
         datasetSummaries.push({legId:String(leg.id),...summary,strikeSelection:selection,...(exactStrike!==undefined?{exactStrike}:{}),
           ...(selection==='PREMIUM_CLOSEST'?{targetPremium:Number(leg.targetPremium)}:{}),
           ...(selection==='DELTA_CLOSEST'?{targetDelta:Number(leg.targetDelta),deltaSelectionMethod:'Black-Scholes from archived IV percent and timestamped underlying spot; 6.5% annual risk-free rate; expiry at 15:30 IST'}:{}),
@@ -2127,6 +2153,7 @@ app.post('/api/market/fno-backtest-history', async (req: Request, res: Response)
           optionTypes:[leg.optionType],expiryCycle:cycle,expiryStep, ...sqlSelectionFilter});
         const expiryAtStoredSession=(date:string)=>expiryForSession(date,cycle as 'WEEKLY'|'MONTHLY',masterContracts,expiryStep,String(symbol))||expiryForStoredSession(date,cycle as 'WEEKLY'|'MONTHLY',expiryStep,sqlRows);
         storedRows=sqlRows.filter(row=>{
+          if(!isVerifiedDhanHistoricalOptionRow(row))return false;
           if((row.expiryStep??0)!==expiryStep)return false;
           const marker=`ROLLING_${cycle}_${expiryStep}`;
           if(row.expiryDate===marker)return row.dataSource==='dhan-rolling'&&row.expiryCycle===cycle;
@@ -2195,17 +2222,23 @@ app.post('/api/market/fno-backtest-history', async (req: Request, res: Response)
     const missingRanges = getFnoMissingRanges(spotCandles, legSeries);
     const optionTimesByLeg=legSeries.map(series=>new Set(series.candles.map(option=>option.timestamp)));
     const completeBars = spotCandles.reduce((count,candle)=>count+(optionTimesByLeg.every(times=>times.has(candle.timestamp))?1:0),0);
-    if (completeBars !== spotCandles.length) {
+    if (completeBars < 2) {
       return res.status(422).json({
-        error: `Real option history covers ${completeBars}/${spotCandles.length} required bars. Fill every option-data gap before running a backtest.`,
+        error: `Only ${completeBars} timestamps have real candles for the underlying and every option leg; at least two are required.`,
         ...(optionFallbackWarnings.length ? { dataWarnings: optionFallbackWarnings } : {}),
-        coverage: { requestedSpotBars: spotCandles.length, completeBars },
+        coverage: { expectedSpotBars: expectedSpotGrid.length, storedSpotBars: rawSpotCandles.length, requestedSpotBars: spotCandles.length, completeBars },
+        spotMissingRanges,
         missingRanges,
       legCoverage: legSeries.map(({legId,candles,providers,storedBars,fetchedBars,conflicts,sqlBeforeBars,sqlAfterBars,sqlCovered})=>({legId,providers,storedBars,fetchedBars,conflicts,bars:candles.length,sqlStatus:sqlCovered?'complete':sqlAfterBars?'partial':'missing',sqlCachedBars:sqlBeforeBars,sqlStoredBars:sqlAfterBars})),
       });
     }
     const sourceNames=[...new Set(legSeries.flatMap(series=>series.providers))];
     await yieldForRequestLifecycle();
+    const dataWarnings=[
+      ...(missingSpotTimestamps.length ? [`Underlying history is incomplete: ${rawSpotCandles.length}/${expectedSpotGrid.length} expected 1m candles are available; ${missingSpotTimestamps.length} missing candle(s) were skipped.`] : []),
+      ...(completeBars<spotCandles.length ? [`Option history is incomplete at ${spotCandles.length-completeBars} timestamp(s); those timestamps will be skipped for every leg.`] : []),
+      ...optionFallbackWarnings,
+    ];
     return res.json({ symbol, interval, source:sourceNames.join('+')||'no-option-data', dataProvider:sourceNames, datasetVersion:'dhan_historical_options.sqlite:v3',
       datasetSummaries,underlyingSql:{beforeStatus:spotSqlBefore.covered?'complete':'partial-or-missing',beforeBars:spotSqlBefore.candles.length,
         afterStatus:spotSqlAfter.covered?'complete':'partial',afterBars:spotSqlAfter.candles.length,downloadedBars:Math.max(0,spotSqlAfter.candles.length-spotSqlBefore.candles.length)},
@@ -2216,7 +2249,9 @@ app.post('/api/market/fno-backtest-history', async (req: Request, res: Response)
         bidAskSpread:'Not available in historical OHLC; configured spread assumption is applied at half-spread per fill',
         charges:'Entry and exit IST dates select the applicable statutory F&O schedule; pre-2024-10-01 exchange charges use an estimated legacy rate',
       },
-      legSeries:legSeries.map(({legId,candles})=>({legId,candles})),coverage:{requestedSpotBars:spotCandles.length,completeBars,missingRanges},missingRanges,
+      legSeries:legSeries.map(({legId,candles})=>({legId,candles})),
+      coverage:{expectedSpotBars:expectedSpotGrid.length,storedSpotBars:rawSpotCandles.length,requestedSpotBars:spotCandles.length,completeBars,
+        missingSpotCandles:missingSpotTimestamps.length,missingRanges},spotMissingRanges,missingRanges,dataWarnings,
       timingsMs:{spotDownloadAndCache:Math.round(spotDownloadMs),sqliteLoad:Math.round(sqliteLoadMs),optionProviderFallback:Math.round(optionProviderMs),totalPreparation:Math.round(performance.now()-routeStartedAt)} });
   } catch (err) {
     if(requestAbort.signal.aborted||res.destroyed)return;
@@ -2440,7 +2475,7 @@ async function runDhanOptionExportJob(job: NonNullable<ReturnType<typeof getExpo
   const spotByTimestamp = new Map(spotCandles.map(candle => [candle.timestamp, candle.close]));
   const preexistingRows=readDhanHistoricalOptionRows({underlying:symbol,from:startDate,to:endDate,interval,offsets,optionTypes,expiryCycle:cycle,expiryStep});
   const contracts = await getDhanOptionContracts(symbol);
-  const masterContracts = contracts.filter(contract => contract.expiryFlag === (cycle === 'WEEKLY' ? 'W' : 'M'));
+  const masterContracts = contracts.filter(contract => cycle === 'MONTHLY' ? contract.expiryFlag === 'M' : true);
   const plan = buildDhanDownloadPlan({symbol,startDate,endDate,interval,cycle,expiryStep,mode,optionTypes,offsets,spotCandles,spotRequests:spotRange.requests,
     contracts:masterContracts,storedRows:preexistingRows,rollingVerified:params.rollingSupported===true,individualVerified:params.individualSupported===true,
     fyersVerified:params.fyersSupported===true});
@@ -2507,7 +2542,9 @@ async function runDhanOptionExportJob(job: NonNullable<ReturnType<typeof getExpo
       const persisted=readDhanHistoricalOptionRows({underlying:symbol,from:item.from,to:item.to,interval,
         expiryCycle:cycle,expiryStep,optionTypes:[item.side],offsets:[item.offset]});
       const expectedTimes=new Set(expected.map(candle=>candle.timestamp));
-      const actualTimes=persisted.filter(row=>item.dates.includes(row.time.slice(0,10))).map(row=>row.timestamp);
+      const selectedExpiryByDate=new Map(item.dates.map(date=>[date,expiryForSession(date,cycle,masterContracts,expiryStep,symbol)]));
+      const actualTimes=persisted.filter(row=>item.dates.includes(row.time.slice(0,10))&&
+        row.expiryDate===selectedExpiryByDate.get(row.time.slice(0,10))).map(row=>row.timestamp);
       const missing=findMissingExpectedTimestamps(expected.map(candle=>candle.timestamp),actualTimes);
       if(missing.length){
         const expectedTimeByTimestamp=new Map(expected.map(candle=>[candle.timestamp,candle.time]));
@@ -2609,7 +2646,8 @@ async function runDhanOptionExportJob(job: NonNullable<ReturnType<typeof getExpo
   // session minute reached SQLite. Re-plan from persisted rows and keep the
   // job visibly incomplete when any rolling series still has timestamp gaps.
   if(params.databaseOnly===true&&offsets.every(offset=>Math.abs(offset)<=10)){
-    const persistedRows=readDhanHistoricalOptionRows({underlying:symbol,from:startDate,to:endDate,interval,offsets,optionTypes,expiryCycle:cycle,expiryStep});
+      const persistedRows=readDhanHistoricalOptionRows({underlying:symbol,from:startDate,to:endDate,interval,offsets,optionTypes,expiryCycle:cycle,expiryStep})
+        .filter(row=>{const selected=expiryForSession(row.time.slice(0,10),cycle,masterContracts,expiryStep,symbol);return !selected||row.expiryDate===selected;});
     const verification=buildDhanDownloadPlan({symbol,startDate,endDate,interval,cycle,expiryStep,mode,optionTypes,offsets,
       spotCandles,contracts:masterContracts,storedRows:persistedRows,rollingVerified:params.rollingSupported===true,
       individualVerified:params.individualSupported===true,fyersVerified:false});
@@ -2798,31 +2836,44 @@ async function runDhanOptionExportJob(job: NonNullable<ReturnType<typeof getExpo
 async function runStoredDhanOptionArchiveJob(job: NonNullable<ReturnType<typeof getExportJob>>): Promise<void> {
   const p = job.params as { symbol:string; startDate:string; endDate:string; interval:string; cycle:'WEEKLY'|'MONTHLY'; expiryStep:0|1; offsets:number[]; optionTypes:Array<'CE'|'PE'> };
   const rawFilter = { underlying:p.symbol, from:p.startDate, to:p.endDate, interval:p.interval, expiryCycle:p.cycle, expiryStep:p.expiryStep, offsets:p.offsets, optionTypes:p.optionTypes };
-  const unresolvedRows=Math.max(0,summarizeDhanHistoricalOptionDataset(rawFilter).bars-summarizeDhanHistoricalOptionDataset({...rawFilter,validatedOnly:true}).bars);
-  const filter = {...rawFilter,validatedOnly:true};
-  const groups = listDhanHistoricalOptionExportGroups(filter);
+  const groups = listDhanHistoricalOptionExportGroups(rawFilter,{includeUnverified:true});
+  const unresolvedGaps = listDhanHistoricalOptionGaps({...rawFilter,status:'unresolved'});
   const totalRows = groups.reduce((sum,group)=>sum+Number(group.bars),0);
-  if (!totalRows) throw new Error(unresolvedRows
-    ? `No validated option candles are available in this selection. ${unresolvedRows.toLocaleString()} unresolved or unverified rows remain stored and were excluded from the archive.`
-    : 'There are no stored validated option candles in the selected range and filters to archive.');
+  const verifiedRows=groups.filter(group=>group.identityStatus==='verified').reduce((sum,group)=>sum+Number(group.bars),0);
+  const unverifiedRows=totalRows-verifiedRows;
+  if (!totalRows) throw new Error('There are no stored option candles in the selected range and filters to archive.');
   const outputPath = path.join(getDataDirectory('exports'),`${job.id}.zip`);
   const entries: StreamingZipEntry[] = [];
   let progress = 0;
-  updateExportJob(job.id,job.ownerId,{status:'running',phase:'Archiving verified database rows',startedAt:Date.now(),updatedAt:Date.now(),progress:0,total:totalRows});
+  updateExportJob(job.id,job.ownerId,{status:'running',phase:'Archiving stored candles with identity labels',startedAt:Date.now(),updatedAt:Date.now(),progress:0,total:totalRows});
   const ensureActive=()=>{if(getExportJob(job.id,job.ownerId)?.status==='cancelled')throw new Error('Database archive cancelled.');};
   for(const group of groups){
-    const name=`${financialMonthPath(`${group.month}-01`)}/EXP_${group.expiryDate}/${group.optionType} ${group.strike}.txt`;
-    const source=async function*(){let n=0;for await(const row of streamDhanHistoricalOptionRows({...filter,expiryDate:group.expiryDate,optionTypes:[group.optionType],strike:group.strike,month:group.month})){if(n++%256===0)ensureActive();progress++;if(progress%500===0||progress===totalRows)updateExportJob(job.id,job.ownerId,{progress,updatedAt:Date.now(),phase:'Archiving verified database rows'});yield `${formatDhanOptionTxtRow(row)}\r\n`;}};
+    const identityFilter={...rawFilter,identityStatus:group.identityStatus};
+    const expiryFolder=group.identityStatus==='verified'?`EXP_${group.expiryDate}`:`UNVERIFIED_ROLLING/${p.cycle}_STEP_${p.expiryStep}/EXPIRY_LABEL_${group.expiryDate}`;
+    const name=`${financialMonthPath(`${group.month}-01`)}/${expiryFolder}/${group.optionType} ${group.strike}.txt`;
+    const source=async function*(){let n=0;for await(const row of streamDhanHistoricalOptionRows({...identityFilter,expiryDate:group.expiryDate,optionTypes:[group.optionType],strike:group.strike,month:group.month})){if(n++%256===0)ensureActive();progress++;if(progress%500===0||progress===totalRows)updateExportJob(job.id,job.ownerId,{progress,updatedAt:Date.now(),phase:'Archiving stored candles with identity labels'});yield `${formatDhanOptionTxtRow(row)}\r\n`;}};
     entries.push({name,source:Readable.from(source())});
   }
   const csvCell=(value:unknown)=>{const text=String(value??'');return /[",\r\n]/.test(text)?`"${text.replaceAll('"','""')}"`:text;};
-  const metadata=async function*(){yield 'Underlying,Expiry,ExpiryCycle,ExpiryStep,OptionType,Strike,ATMOffset,TimestampIST,Timestamp,Interval,Open,High,Low,Close,Volume,UnderlyingSpot,Source,JobId\r\n';let n=0;for await(const row of streamDhanHistoricalOptionRows(filter)){if(n++%256===0)ensureActive();yield [row.underlying,row.expiryDate,row.expiryCycle,row.expiryStep,row.optionType,row.strike,row.atmOffset,row.time,row.timestamp,row.interval,row.open,row.high,row.low,row.close,row.volume,row.underlyingSpot,row.dataSource,row.downloadJobId].map(csvCell).join(',')+'\r\n';}};
+  const metadata=async function*(){yield 'IdentityStatus,ExpiryLabelStatus,CalendarExpectedExpiry,Underlying,ExpiryLabel,ExpiryCycle,ExpiryStep,OptionType,Strike,ATMOffset,TimestampIST,Timestamp,Interval,Open,High,Low,Close,Volume,UnderlyingSpot,Source,SecurityId,ProviderContractId,JobId\r\n';let n=0;for await(const row of streamDhanHistoricalOptionRows(rawFilter)){if(n++%256===0)ensureActive();const expectedExpiry=expiryForSession(row.time.slice(0,10),p.cycle,[],p.expiryStep,p.symbol);const expiryLabelStatus=expectedExpiry?(row.expiryDate===expectedExpiry?'current':'superseded'):'unresolved';yield [isVerifiedDhanHistoricalOptionRow(row)?'verified':'unverified',expiryLabelStatus,expectedExpiry||'',row.underlying,row.expiryDate,row.expiryCycle,row.expiryStep,row.optionType,row.strike,row.atmOffset,row.time,row.timestamp,row.interval,row.open,row.high,row.low,row.close,row.volume,row.underlyingSpot,row.dataSource,row.securityId,row.providerContractId,row.downloadJobId].map(csvCell).join(',')+'\r\n';}};
   entries.push({name:'metadata.csv',source:Readable.from(metadata())});
-  entries.push({name:'metadata.json',source:Buffer.from(JSON.stringify({symbol:p.symbol,startDate:p.startDate,endDate:p.endDate,interval:p.interval,cycle:p.cycle,expiryStep:p.expiryStep,expirySelection:p.expiryStep===0?'NEAREST_PER_SESSION_ROLLING':'NEXT_PER_SESSION_ROLLING',offsets:p.offsets,optionTypes:p.optionTypes,storedValidatedRows:totalRows,excludedUnresolvedOrUnverifiedRows:unresolvedRows,expiryGroups:groups.length,archiveCompleteness:'VALIDATED_STORED_ROWS_ONLY; unresolved rows are excluded; calendar gaps are listed in the database workspace'},null,2),'utf8')});
-  entries.push({name:'README.txt',source:Buffer.from(`${p.symbol} stored rolling-expiry option archive\r\nDates: ${p.startDate} to ${p.endDate}\r\nValidated rows: ${totalRows}\r\nExcluded unresolved/unverified rows: ${unresolvedRows}\r\nExpiry: ${p.cycle}, offset ${p.expiryStep} (${p.expiryStep===0?'nearest':'next'} expiry per session)\r\nOnly rows with a concrete contract identity and valid OHLCV are included. Unresolved rolling-provider rows are retained in SQLite but omitted here. Missing dates or strike series were not generated. See metadata.csv and the workspace coverage calendar.\r\n`,'utf8')});
+  const gapCsv=async function*(){
+    yield 'Underlying,Interval,ExpiryCycle,ExpiryStep,OptionType,ATMOffset,ExpectedExpiry,ExpectedTimeIST,Timestamp,Status,Attempts,Reason,JobId,FirstSeenAt,LastSeenAt\r\n';
+    for(const gap of unresolvedGaps){
+      ensureActive();
+      const expectedExpiry=expiryForSession(gap.time.slice(0,10),p.cycle,[],p.expiryStep,p.symbol)||'';
+      yield [gap.underlying,gap.interval,gap.expiryCycle,gap.expiryStep,gap.optionType,gap.atmOffset,expectedExpiry,gap.time,gap.timestamp,gap.status,gap.attempts,gap.reason,gap.jobId,gap.firstSeenAt,gap.lastSeenAt].map(csvCell).join(',')+'\r\n';
+    }
+  };
+  entries.push({name:'gaps.csv',source:Readable.from(gapCsv())});
+  entries.push({name:'metadata.json',source:Buffer.from(JSON.stringify({symbol:p.symbol,startDate:p.startDate,endDate:p.endDate,interval:p.interval,cycle:p.cycle,expiryStep:p.expiryStep,expirySelection:p.expiryStep===0?'NEAREST_PER_SESSION_ROLLING':'NEXT_PER_SESSION_ROLLING',offsets:p.offsets,optionTypes:p.optionTypes,storedRows:totalRows,verifiedRows,unverifiedRows,unresolvedGapCount:unresolvedGaps.length,gapsFile:'gaps.csv',expiryGroups:groups.length,archiveCompleteness:unverifiedRows?'STORED_ROWS_WITH_EXPLICIT_UNVERIFIED_IDENTITY_AND_GAP_LEDGER':'VERIFIED_STORED_ROWS_WITH_GAP_LEDGER',identityPolicy:'Dhan rolling rows are verified when the provider expiry family/code, verified NSE session calendar, returned per-candle strike/spot, option side, and stored expiry agree to form an exact per-candle contract tuple. SecurityId remains blank because the rolling endpoint does not return one. Legacy rows without request-level selector provenance are separated under UNVERIFIED_ROLLING.'},null,2),'utf8')});
+  entries.push({name:'README.txt',source:Buffer.from(`${p.symbol} stored rolling-expiry option archive\r\nDates: ${p.startDate} to ${p.endDate}\r\nStored rows: ${totalRows}\r\nContract-verified rows: ${verifiedRows}\r\nUnverified rolling-provider rows: ${unverifiedRows}\r\nUnresolved expected candles: ${unresolvedGaps.length}\r\nExpiry request: ${p.cycle}, offset ${p.expiryStep} (${p.expiryStep===0?'nearest':'next'} expiry per session)\r\n\r\nVerified Dhan rows contain genuine provider OHLCV and the exact per-candle underlying, expiry, side and strike tuple. Their provenance records Dhan's requested expiry family/code and the verified NSE calendar resolution; SecurityId stays blank because the rolling endpoint does not return it. Rows under UNVERIFIED_ROLLING are genuine stored provider candles that lack enough request-level evidence to verify that tuple. Check IdentityStatus, ExpiryLabelStatus, CalendarExpectedExpiry, SecurityId, ProviderContractId and Source in metadata.csv. Exact missing timestamps, expected expiry labels and provider attempt reasons are in gaps.csv. No candles were generated to fill gaps.\r\n`,'utf8')});
   try{await writeStreamingZip(outputPath,entries);ensureActive();}
   catch(error){if(getExportJob(job.id,job.ownerId)?.status==='cancelled'){try{fs.rmSync(outputPath,{force:true});}catch{}return;}throw error;}
-  updateExportJob(job.id,job.ownerId,{status:'complete',phase:'Database archive ready',progress:totalRows,total:totalRows,updatedAt:Date.now(),estimatedRemainingMs:0,outputPath,error:null});
+  const archiveWarnings:string[]=[];
+  if(unverifiedRows)archiveWarnings.push(`${unverifiedRows.toLocaleString()} stored row(s) have unverified rolling-contract identity and are separated in UNVERIFIED_ROLLING.`);
+  if(unresolvedGaps.length)archiveWarnings.push(`${unresolvedGaps.length.toLocaleString()} expected candle(s) remain unresolved; exact timestamps and provider reasons are listed in gaps.csv.`);
+  updateExportJob(job.id,job.ownerId,{status:'complete',phase:unresolvedGaps.length?`Database archive ready (${unresolvedGaps.length.toLocaleString()} gaps listed)`:unverifiedRows?'Database archive ready (unverified rows labelled)':'Database archive ready',progress:totalRows,total:totalRows,updatedAt:Date.now(),estimatedRemainingMs:0,outputPath,error:archiveWarnings.length?archiveWarnings.join(' '):null});
 }
 
 async function runSnapshotExportJob(id: string, ownerId: string): Promise<void> {
@@ -2981,7 +3032,7 @@ app.get('/api/admin/market-data/dhan-options/database', (req: Request, res: Resp
   const from = `${year}-${String(month).padStart(2,'0')}-01`;
   const to = new Date(Date.UTC(year,month,0)).toISOString().slice(0,10);
   try {
-    const overview=getDhanOptionDatabaseOverview({ underlying:symbol,from,to,interval,expiryCycle:cycle as 'WEEKLY'|'MONTHLY',expiryStep:step as 0|1,offsetBelow:below,offsetAbove:above });
+    const overviewBase=getDhanOptionDatabaseOverview({ underlying:symbol,from,to,interval,expiryCycle:cycle as 'WEEKLY'|'MONTHLY',expiryStep:step as 0|1,offsetBelow:below,offsetAbove:above });
     const masterContracts=readDhanOptionContracts(symbol);
     const calendarDays=listIndexTradingSessions(symbol,from,to);
     const sessions=calendarDays.filter(session=>session.kind==='regular'||session.kind==='special');
@@ -2989,14 +3040,22 @@ app.get('/api/admin/market-data/dhan-options/database', (req: Request, res: Resp
     const cycleUnavailableDates=sessionDates.filter(date=>indexOptionCycleUnavailableReason(symbol,cycle as 'WEEKLY'|'MONTHLY',date)!==null);
     const cycleAvailableSessions=sessions.filter(session=>!cycleUnavailableDates.includes(session.date));
     const calendarUnknownDates=calendarDays.filter(session=>session.kind==='calendar-unknown').map(session=>session.date);
-    const rows=readDhanHistoricalOptionRows({underlying:symbol,from,to,interval,offsets:Array.from({length:below+above+1},(_,i)=>i-below),optionTypes:['CE','PE'],expiryCycle:cycle as 'WEEKLY'|'MONTHLY',expiryStep:step as 0|1});
+    const allRows=readDhanHistoricalOptionRows({underlying:symbol,from,to,interval,offsets:Array.from({length:below+above+1},(_,i)=>i-below),optionTypes:['CE','PE'],expiryCycle:cycle as 'WEEKLY'|'MONTHLY',expiryStep:step as 0|1});
+    const rows=allRows.filter(row=>{const selected=expiryForSession(row.time.slice(0,10),cycle as 'WEEKLY'|'MONTHLY',masterContracts,step as 0|1,symbol);return !selected||row.expiryDate===selected;});
+    const dailyCoverage=new Map<string,{bars:number;series:Set<string>;expiries:Set<string>}>();
+    for(const row of rows){const date=row.time.slice(0,10),day=dailyCoverage.get(date)||{bars:0,series:new Set<string>(),expiries:new Set<string>()};
+      day.bars++;day.series.add(`${row.optionType}:${row.atmOffset}`);day.expiries.add(row.expiryDate);dailyCoverage.set(date,day);}
+    const overview={...overviewBase,database:{...overviewBase.database,bars:rows.length},days:overviewBase.days.map(day=>{
+      const actual=dailyCoverage.get(day.date);return {...day,bars:actual?.bars||0,series:actual?.series.size||0,expiries:actual?.expiries.size||0};})};
     const gapSummaries=summarizeDhanHistoricalOptionGaps({underlying:symbol,from,to,interval,expiryCycle:cycle as 'WEEKLY'|'MONTHLY',expiryStep:step as 0|1,
       offsets:Array.from({length:below+above+1},(_,i)=>i-below),optionTypes:['CE','PE'],status:'unresolved'});
     const gapSummaryBySeriesDate=new Map(gapSummaries.map(gap=>[`${gap.date}|${gap.optionType}:${gap.atmOffset}`,gap]));
     const counts=new Map<string,Set<string>>();
     const unresolvedCounts=new Map<string,number>();
-    for(const row of rows){const key=row.time.slice(0,16);const series=counts.get(key)||new Set<string>();series.add(`${row.optionType}:${row.atmOffset}`);counts.set(key,series);
-      if(row.expiryDate.startsWith('ROLLING_')||row.expiryCycle==='UNKNOWN'||row.dataSource==='dhan-rolling')unresolvedCounts.set(key,(unresolvedCounts.get(key)||0)+1);}
+    for(const row of rows){const selectedExpiry=expiryForSession(row.time.slice(0,10),cycle as 'WEEKLY'|'MONTHLY',masterContracts,step as 0|1,symbol);
+      if(selectedExpiry&&row.expiryDate!==selectedExpiry)continue;
+      const key=row.time.slice(0,16);const series=counts.get(key)||new Set<string>();series.add(`${row.optionType}:${row.atmOffset}`);counts.set(key,series);
+      if(!isVerifiedDhanHistoricalOptionRow(row))unresolvedCounts.set(key,(unresolvedCounts.get(key)||0)+1);}
     const expectedSeries=overview.expectedSeries;
     const minuteAudit=cycleAvailableSessions.map(session=>{
       const absent:string[]=[],partial:string[]=[],missingBySeries=new Map<string,string[]>();let missingSeriesCandles=0,unresolvedSeriesRows=0;
@@ -3017,7 +3076,7 @@ app.get('/api/admin/market-data/dhan-options/database', (req: Request, res: Resp
     // Make day cards and the detailed analyzer use the same expected minute ×
     // selected-series grid. Series presence alone is insufficient.
     const days=reconcileDhanOptionDayCompleteness(overview.days,minuteAudit,expectedSeries,cycleUnavailableDates);
-    return res.json({...overview,days,sessionDates,calendarDays,calendarUnknownDates,cycleUnavailableDates,
+    return res.json({...overview,days,sessionDates,calendarDays,calendarUnknownDates,cycleUnavailableDates,rowsExcludedForExpiryMismatch:allRows.length-rows.length,
       unresolvedGapCount:gapSummaries.reduce((sum,gap)=>sum+Number(gap.gapCount||0),0),minuteAudit});
   } catch (error) { return res.status(503).json({ error: error instanceof Error ? error.message : 'Could not read the historical options database.' }); }
 });
@@ -3083,7 +3142,7 @@ app.post('/api/admin/market-data/dhan-options/feasibility', async (req: Request,
   try {
     const allContracts = await getDhanOptionContracts(symbol);
     const flag = cycle === 'WEEKLY' ? 'W' : 'M';
-    const contracts = allContracts.filter(contract => contract.expiryFlag === flag);
+    const contracts = cycle==='WEEKLY'?allContracts:allContracts.filter(contract => contract.expiryFlag === flag);
     const spotRange = await loadDhanSpotCandlesForOptionRange(symbol, interval, startDate, endDate);
     const spotByTime = new Map(spotRange.candles.map(candle => [candle.time, candle.close]));
     const spotCacheError = spotRange.error;
@@ -3140,11 +3199,12 @@ app.post('/api/admin/market-data/dhan-options/feasibility', async (req: Request,
     }
     const storedBarsBySeries=new Map<string,Set<number>>();
     for(const row of storedRows){
+      if(!isVerifiedDhanHistoricalOptionRow(row))continue;
       if((row.expiryStep??0)!==expiryStep)continue;
       const selectedExpiry=expectedExpiryBySession.get(row.time.slice(0,10));
       const selectedRolling=row.expiryDate===`ROLLING_${cycle}_${expiryStep}` || (expiryStep===0&&row.expiryDate===`ROLLING_${cycle}`);
-      // The Dhan rolling endpoint does not expose an expired contract ID; its
-      // marker and expiryStep record which relative expiry it requested.
+      // Only rows with a verified per-candle contract tuple count toward
+      // exact expiry completeness.
       if(!selectedRolling&&selectedExpiry&&row.expiryDate!==selectedExpiry)continue;
       if(!selectedRolling&&!selectedExpiry){
         const key=`${row.time.slice(0,10)}|${row.optionType}|${row.atmOffset}`;

@@ -6,19 +6,20 @@ import path from 'node:path';
 import { isolateTestDataDirectory } from './testDataDirectory';
 import { DatabaseSync } from 'node:sqlite';
 import { readDhanHistoricalOptionRows, listDhanHistoricalOptionExportGroups, streamDhanHistoricalOptionRows, readDhanOptionContracts, storeDhanHistoricalOptionRows, storeDhanOptionMasterSnapshot, getCompletedDhanOptionTasks, updateDhanOptionTask, countDhanHistoricalOptionConflicts, summarizeDhanHistoricalOptionCoverage, summarizeDhanHistoricalOptionDataset, recordDhanHistoricalOptionGaps, summarizeDhanHistoricalOptionGaps, listDhanHistoricalOptionGaps, deleteDhanHistoricalOptionRows, reconcileDhanOptionDayCompleteness } from './dhanHistoricalOptionStore';
+import { dhanRollingContractIdentity } from './historicalIndexExpiryCalendar';
 
 test('daily calendar status is reconciled from the same minute × series grid as the analyzer',()=>{
-  const days=[{date:'2026-11-05',bars:15_624,series:42,status:'complete'},
-    {date:'2026-11-02',bars:15_741,series:42,status:'complete'},
-    {date:'2026-11-06',bars:15_750,series:42,status:'complete'}];
+  const days=[{date:'2026-11-05',bars:16_044,series:42,status:'complete'},
+    {date:'2026-11-02',bars:16_168,series:42,status:'complete'},
+    {date:'2026-11-06',bars:16_170,series:42,status:'complete'}];
   const audit=[
-    {date:'2026-11-05',expectedMinutes:375,missingSeriesCandles:126,missingCommonMinuteCount:3,unresolvedSeriesRows:15_624},
-    {date:'2026-11-02',expectedMinutes:375,missingSeriesCandles:9,missingCommonMinuteCount:0,unresolvedSeriesRows:15_741},
-    {date:'2026-11-06',expectedMinutes:375,missingSeriesCandles:0,missingCommonMinuteCount:0,unresolvedSeriesRows:0},
+    {date:'2026-11-05',expectedMinutes:385,missingSeriesCandles:126,missingCommonMinuteCount:3,unresolvedSeriesRows:16_044},
+    {date:'2026-11-02',expectedMinutes:385,missingSeriesCandles:2,missingCommonMinuteCount:0,unresolvedSeriesRows:16_168},
+    {date:'2026-11-06',expectedMinutes:385,missingSeriesCandles:0,missingCommonMinuteCount:0,unresolvedSeriesRows:0},
   ];
   const reconciled=reconcileDhanOptionDayCompleteness(days,audit,42);
   assert.deepEqual(reconciled.map(day=>[day.status,day.expectedCandles,day.presentCandles,day.missingSeriesCandles]),[
-    ['partial',15_750,15_624,126],['partial',15_750,15_741,9],['complete',15_750,15_750,0],
+    ['partial',16_170,16_044,126],['partial',16_170,16_168,2],['complete',16_170,16_170,0],
   ]);
   assert.equal(reconcileDhanOptionDayCompleteness(days,[],42,['2026-11-05'])[0].status,'not-applicable');
   assert.equal(reconcileDhanOptionDayCompleteness(days,[{...audit[2],unresolvedSeriesRows:15_750}],42)[2].status,'identity-unresolved');
@@ -186,25 +187,34 @@ test('concrete expiry rows do not silently delete separate unresolved rolling ro
   }finally{restoreDataDirectory();process.chdir(priorCwd);fs.rmSync(temp,{recursive:true,force:true});}
 });
 
-test('validated archives exclude rolling rows whose expiry is only calendar-inferred',async()=>{
+test('validated archives include Dhan rolling rows with exact request and calendar identity',async()=>{
   const priorCwd=process.cwd();const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dhan-option-archive-validation-'));
   const restoreDataDirectory=isolateTestDataDirectory(temp);
   try{
     process.chdir(temp);
-    const base={underlying:'NIFTY',expiryDate:'2026-11-24',optionType:'CE' as const,expiryStep:0 as const,expiryCycle:'WEEKLY' as const,
-      timestamp:1795501500000,time:'2026-11-24 09:15',interval:'1m',open:10,high:12,low:9,close:11,volume:100,underlyingSpot:24125};
+    const base={underlying:'NIFTY',expiryDate:'2026-11-23',optionType:'CE' as const,expiryStep:0 as const,expiryCycle:'WEEKLY' as const,
+      timestamp:Date.parse('2026-11-23T09:15:00+05:30'),time:'2026-11-23 09:15',interval:'1m',open:10,high:12,low:9,close:11,volume:100,underlyingSpot:24125};
     storeDhanHistoricalOptionRows([{...base,securityId:'NIFTY-EXACT',strike:24150,atmOffset:0,dataSource:'fyers-expired',downloadJobId:'archive-test',providerContractId:'NSE:NIFTYCE24150'}]);
     storeDhanHistoricalOptionRows([{...base,securityId:'',strike:24200,atmOffset:1,dataSource:'dhan-rolling',downloadJobId:'archive-test',providerContractId:'DHAN_ROLLING:WEEKLY:0:CE:1'}]);
-    storeDhanHistoricalOptionRows([{...base,securityId:'',strike:24250,atmOffset:2,dataSource:'dhan-rolling',downloadJobId:'archive-test',
-      providerContractId:'DHAN_ROLLING_INFERRED:NSE_CALENDAR_INFERENCE_V1:NIFTY:WEEKLY:0:2026-11-24:WEEKLY:0:CE:2'}]);
-    const filter={underlying:'NIFTY',from:'2026-11-24',to:'2026-11-24',interval:'1m',expiryCycle:'WEEKLY' as const,expiryStep:0 as const,offsets:[0,1,2],optionTypes:['CE']};
+    const requestIdentity=dhanRollingContractIdentity({sessionDate:'2026-11-23',symbol:'NIFTY',cycle:'WEEKLY',expiryStep:0,optionType:'CE',atmOffset:2});
+    assert.ok(requestIdentity);
+    storeDhanHistoricalOptionRows([{...base,securityId:'',strike:24250,atmOffset:2,dataSource:'dhan-rolling',downloadJobId:'archive-test',providerContractId:requestIdentity}]);
+    const filter={underlying:'NIFTY',from:'2026-11-23',to:'2026-11-23',interval:'1m',expiryCycle:'WEEKLY' as const,expiryStep:0 as const,offsets:[0,1,2],optionTypes:['CE']};
     assert.equal(summarizeDhanHistoricalOptionDataset(filter).bars,3);
     const groups=listDhanHistoricalOptionExportGroups(filter);
-    assert.equal(groups.length,1);
+    assert.equal(groups.length,2);
     assert.equal(groups[0].strike,24150);
+    assert.equal(groups[1].strike,24250);
+    const allGroups=listDhanHistoricalOptionExportGroups(filter,{includeUnverified:true});
+    assert.equal(allGroups.reduce((sum,group)=>sum+group.bars,0),3,'database ZIP grouping must retain rolling rows');
+    assert.equal(allGroups.filter(group=>group.identityStatus==='verified').reduce((sum,group)=>sum+group.bars,0),2);
+    assert.equal(allGroups.filter(group=>group.identityStatus==='unverified').reduce((sum,group)=>sum+group.bars,0),1);
     const archived=[];
     for await(const row of streamDhanHistoricalOptionRows({...filter,validatedOnly:true}))archived.push(row);
-    assert.equal(archived.length,1);
-    assert.deepEqual(archived.map(row=>row.dataSource),['fyers-expired']);
+    assert.equal(archived.length,2);
+    assert.deepEqual(archived.map(row=>row.dataSource).sort(),['dhan-rolling','fyers-expired']);
+    const unverified=[];
+    for await(const row of streamDhanHistoricalOptionRows({...filter,identityStatus:'unverified'}))unverified.push(row);
+    assert.equal(unverified.length,1,'legacy rows without request identity remain available only in the labelled unverified ZIP section');
   }finally{restoreDataDirectory();process.chdir(priorCwd);fs.rmSync(temp,{recursive:true,force:true});}
 });

@@ -5,6 +5,7 @@ import { generateSimulationTimeline } from './backtestEngine';
 import type { Strategy,Candle } from '../types/trading';
 import { calculateBlackScholes } from './blackScholes';
 import { expectedNseSessionCandles } from './nseTradingSessions';
+import { dhanRollingContractIdentity } from './historicalIndexExpiryCalendar';
 
 const base = { time:'2024-01-02 09:15',timestamp:1704186900000,expiryDate:'2024-01-04',optionType:'CE',atmOffset:0,
   open:100,high:102,low:99,close:101,volume:20,dataSource:'fyers-expired',underlyingSpot:22001,strike:22000 };
@@ -34,7 +35,7 @@ test('stored option selection matches strike, side, expiry and spot timestamp',(
   assert.equal(result[0].expiryDate,'2024-01-04');
 });
 
-test('calendar-inferred Dhan rolling rows are excluded without provider contract identity',()=>{
+test('legacy calendar-only Dhan rolling rows are excluded without provider selector provenance',()=>{
   const timestamp=Date.parse('2026-11-12T09:29:00+05:30');
   const expiryDate='2026-11-17';
   const providerContractId=`DHAN_ROLLING_INFERRED:NSE_CALENDAR_INFERENCE_V1:NIFTY:WEEKLY:0:${expiryDate}:WEEKLY:0:PE:3`;
@@ -44,6 +45,23 @@ test('calendar-inferred Dhan rolling rows are excluded without provider contract
   const result=selectStoredOptionCandlesForLeg({rows:[row],spotCandles:[spot],strikeInterval:50,offset:3,optionType:'PE',
     expiryCycle:'WEEKLY',expiryStep:0,expectedExpiryAt:()=>expiryDate});
   assert.deepEqual(result,[]);
+});
+
+test('Dhan rolling candles are usable when returned strike and expiry selector resolve one exact contract tuple',()=>{
+  const timestamp=Date.parse('2026-11-12T09:29:00+05:30');
+  const expiryDate='2026-11-17';
+  const providerContractId=dhanRollingContractIdentity({sessionDate:'2026-11-12',symbol:'NIFTY',cycle:'WEEKLY',expiryStep:0,optionType:'PE',atmOffset:3});
+  assert.ok(providerContractId);
+  const row={...base,underlying:'NIFTY',time:'2026-11-12 09:29',timestamp,optionType:'PE',atmOffset:3,strike:25450,underlyingSpot:25325,
+    expiryDate,expiryCycle:'WEEKLY' as const,expiryStep:0 as const,dataSource:'dhan-rolling',providerContractId};
+  const spot:Candle={time:row.time,timestamp,open:25325,high:25325,low:25325,close:25325,volume:1};
+  const result=selectStoredOptionCandlesForLeg({rows:[row],spotCandles:[spot],strikeInterval:50,offset:3,optionType:'PE',expiryCycle:'WEEKLY',expiryStep:0,
+    expectedExpiryAt:()=>expiryDate});
+  assert.equal(result.length,1);
+  assert.equal(result[0].strike,25450);
+  assert.equal(result[0].expiryDate,expiryDate);
+  const verified=filterVerifiedOptionContractCandles({candles:result,expectedStrikeAt:()=>25450,expectedExpiryAt:()=>expiryDate});
+  assert.equal(verified.length,1);
 });
 
 test('ambiguous duplicate contracts at a timestamp are excluded',()=>{
@@ -152,16 +170,24 @@ test('stored option selection excludes unresolved rolling and unknown-cycle cand
   assert.equal(result[0].expiryDate,base.expiryDate);
 });
 
-test('NSE calendar-inferred rolling expiry is not accepted as verified contract identity',()=>{
+test('Dhan rolling identity requires the exact calendar and provider expiry selector',()=>{
   const providerContractId='DHAN_ROLLING_INFERRED:NSE_CALENDAR_INFERENCE_V1:NIFTY:WEEKLY:0:2026-11-09:WEEKLY:0:CE:0';
+  const exactProviderContractId=dhanRollingContractIdentity({sessionDate:'2026-11-05',symbol:'NIFTY',cycle:'WEEKLY',expiryStep:0,optionType:'CE',atmOffset:0});
+  assert.ok(exactProviderContractId);
   const resolved={...base,time:'2026-11-05 09:15',timestamp:Date.parse('2026-11-05T09:15:00+05:30'),expiryDate:'2026-11-09',dataSource:'dhan-rolling',
-    expiryStep:0,expiryCycle:'WEEKLY' as const,providerContractId};
+    underlying:'NIFTY',expiryStep:0,expiryCycle:'WEEKLY' as const,providerContractId};
   const selected=selectStoredOptionCandlesForLeg({rows:[resolved],spotCandles:[],strikeInterval:50,offset:0,exactStrike:22000,optionType:'CE',
     expiryCycle:'WEEKLY',expiryStep:0,expectedExpiryAt:()=> '2026-11-09'});
   assert.deepEqual(selected,[]);
-  const candle:Candle={...resolved,contractSymbol:providerContractId};
-  assert.deepEqual(filterVerifiedOptionContractCandles({candles:[candle],expectedStrikeAt:()=>22000,expectedExpiryAt:()=> '2026-11-09'}),[]);
-  assert.deepEqual(filterVerifiedOptionContractCandles({candles:[candle],expectedStrikeAt:()=>22000,expectedExpiryAt:()=> '2026-11-17'}),[]);
+  const exact={...resolved,providerContractId:exactProviderContractId};
+  const candle:Candle={...exact,contractSymbol:exactProviderContractId};
+  const exactSelected=selectStoredOptionCandlesForLeg({rows:[exact],spotCandles:[],strikeInterval:50,offset:0,exactStrike:22000,optionType:'CE',
+    expiryCycle:'WEEKLY',expiryStep:0,expectedExpiryAt:()=> '2026-11-09'});
+  assert.equal(exactSelected.length,1);
+  assert.equal(filterVerifiedOptionContractCandles({candles:[candle],expectedStrikeAt:()=>22000,expectedExpiryAt:()=> '2026-11-09'}).length,1);
+  const enriched={...candle,underlying:'NIFTY',optionType:'CE' as const,expiryCycle:'WEEKLY' as const,expiryStep:0 as const,atmOffset:0};
+  assert.equal(filterVerifiedOptionContractCandles({candles:[enriched],expectedStrikeAt:()=>22000,expectedExpiryAt:()=> '2026-11-09'}).length,1);
+  assert.deepEqual(filterVerifiedOptionContractCandles({candles:[enriched],expectedStrikeAt:()=>22000,expectedExpiryAt:()=> '2026-11-17'}),[]);
 });
 
 test('real option leg candles price the trade and preserve contract details',()=>{

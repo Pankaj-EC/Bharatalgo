@@ -35,6 +35,7 @@ test('rolling-options retrieval uses the official underlying ID, exact offset, a
     assert.equal(requests[0].body.strike,'ATM-1');
     assert.equal(requests[0].body.drvOptionType,'PUT');
     assert.equal(requests[0].body.expiryCode,1);
+    assert.equal(requests[0].body.expiryFlag,'MONTH','the month-end contract fills this weekly rolling window');
     assert.equal(requests[0].body.toDate,'2026-11-24');
     assert.equal(candles.length,1);
     assert.equal(candles[0].strike,24100);
@@ -47,7 +48,8 @@ test('rolling-options retrieval uses the official underlying ID, exact offset, a
     await fetchDhanExpiredOptionCandles('NIFTY',{id:'mock-leg',optionType:'PE',expiryType:'NEXT_WEEKLY',strikeSelection:'ATM-1'},
       '2026-11-23','2026-11-23','1m',['2026-11-23']);
     assert.equal(requests.length,2,'next expiry data uses a separate series cache');
-    assert.equal(requests[1].body.expiryCode,2);
+    assert.equal(requests[1].body.expiryFlag,'WEEK');
+    assert.equal(requests[1].body.expiryCode,2,'the expiring monthly contract occupies WEEK code 1 on Nov 23');
     await probeDhanRollingOptionHistory('NIFTY','2026-11-23',undefined,1,'MONTHLY');
     assert.equal(requests[2].body.expiryFlag,'MONTH');
     assert.equal(requests[2].body.expiryCode,2);

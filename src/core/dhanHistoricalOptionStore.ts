@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getDataFilePath } from './dataDirectory';
+import { isVerifiedDhanRollingContractIdentity } from './historicalIndexExpiryCalendar';
 
 export type DhanOptionContract = {
   underlying: string; securityId: string; tradingSymbol: string; expiryDate: string; expiryFlag: 'W' | 'M';
@@ -357,11 +358,30 @@ export type DhanHistoricalOptionFilter = {
   underlying: string; from: string; to: string; interval: string; offsets?: number[]; optionTypes?: string[];
   strikes?: number[];
   expiryDate?: string; expiryDates?: string[]; expiryCycle?: 'WEEKLY'|'MONTHLY'|'UNKNOWN'; expiryStep?:0|1; securityIds?: string[]; downloadJobId?: string; month?: string; strike?: number;
-  validatedOnly?: boolean;
+  validatedOnly?: boolean; identityStatus?:'verified'|'unverified';
 };
 
+const verifiedRollingSelectors=['WEEKLY_1','WEEKLY_2','WEEKLY_3','MONTHLY_1','MONTHLY_2','MONTHLY_3'];
+const verifiedRollingIdentitySql=`(data_source='dhan-rolling' AND security_id='' AND expiry_step IN (0,1) AND (${verifiedRollingSelectors.map(selector=>
+  `${selector.startsWith('WEEKLY')?"expiry_cycle='WEEKLY'":"expiry_cycle IN ('WEEKLY','MONTHLY')"} AND provider_contract_id='DHAN_ROLLING_CONTRACT_V1:NSE_CALENDAR_INFERENCE_V1:'||underlying||':'||expiry_cycle||':'||expiry_step||':'||expiry_date||':PROVIDER_${selector}:'||expiry_cycle||':'||expiry_step||':'||option_type||':'||atm_offset`
+).join(' OR ')}))`;
+const validExactOptionRowSql = `open>0 AND high>=open AND high>=close AND low>0 AND low<=open AND low<=close AND close>0 AND volume>=0 AND underlying_spot>0 AND ((data_source='dhan-individual' AND security_id<>'') OR (data_source='fyers-expired' AND provider_contract_id<>'') OR ${verifiedRollingIdentitySql})`;
+const exactContractIdentitySql = `expiry_date NOT LIKE 'ROLLING_%' AND expiry_cycle IN ('WEEKLY','MONTHLY') AND ${validExactOptionRowSql}`;
+
+export function isVerifiedDhanHistoricalOptionRow(row: Pick<DhanHistoricalOptionRow,
+  'underlying'|'time'|'expiryDate'|'expiryStep'|'expiryCycle'|'optionType'|'atmOffset'|'dataSource'|'securityId'|'providerContractId'|'open'|'high'|'low'|'close'|'volume'|'underlyingSpot'>): boolean {
+  const rollingIdentity=(row.dataSource==='dhan-rolling'&&(row.expiryCycle==='WEEKLY'||row.expiryCycle==='MONTHLY')&&
+    (row.optionType==='CE'||row.optionType==='PE')&&isVerifiedDhanRollingContractIdentity({
+      sessionDate:row.time.slice(0,10),symbol:row.underlying,cycle:row.expiryCycle,expiryStep:row.expiryStep??0,
+      optionType:row.optionType,atmOffset:row.atmOffset,expiryDate:row.expiryDate,providerContractId:row.providerContractId,
+    }));
+  return !row.expiryDate.startsWith('ROLLING_') && (row.expiryCycle==='WEEKLY'||row.expiryCycle==='MONTHLY') &&
+    row.open>0 && row.high>=row.open && row.high>=row.close && row.low>0 && row.low<=row.open && row.low<=row.close && row.close>0 && row.volume>=0 && row.underlyingSpot>0 &&
+    ((row.dataSource==='dhan-individual' && row.securityId!=='') || (row.dataSource==='fyers-expired' && Boolean(row.providerContractId)) || rollingIdentity);
+}
+
 function historicalOptionWhere(params: DhanHistoricalOptionFilter) {
-  const { underlying,from,to,interval,offsets,optionTypes,expiryDate,expiryDates,expiryCycle,expiryStep,securityIds,downloadJobId,month,strike,strikes,validatedOnly } = params;
+  const { underlying,from,to,interval,offsets,optionTypes,expiryDate,expiryDates,expiryCycle,expiryStep,securityIds,downloadJobId,month,strike,strikes,validatedOnly,identityStatus } = params;
   const conditions = ['underlying=?','timestamp BETWEEN ? AND ?','interval=?'];
   const values: Array<string|number> = [underlying,Date.parse(`${from}T00:00:00+05:30`),Date.parse(`${to}T23:59:59.999+05:30`),interval];
   if (offsets?.length && strikes?.length) {
@@ -378,10 +398,8 @@ function historicalOptionWhere(params: DhanHistoricalOptionFilter) {
   if (downloadJobId) { conditions.push('download_job_id=?'); values.push(downloadJobId); }
   if (month) { conditions.push('substr(time,1,7)=?'); values.push(month); }
   if (strike !== undefined) { conditions.push('strike=?'); values.push(strike); }
-  if (validatedOnly) {
-    conditions.push("expiry_date NOT LIKE 'ROLLING_%' AND expiry_cycle IN ('WEEKLY','MONTHLY') AND open>0 AND high>0 AND low>0 AND close>0 AND high>=low AND volume>=0 AND underlying_spot>0");
-    conditions.push("((data_source='dhan-individual' AND security_id<>'') OR (data_source='fyers-expired' AND provider_contract_id<>''))");
-  }
+  if (validatedOnly || identityStatus==='verified') conditions.push(exactContractIdentitySql);
+  else if (identityStatus==='unverified') conditions.push(`NOT (${exactContractIdentitySql})`);
   return { conditions, values };
 }
 
@@ -461,15 +479,17 @@ export function summarizeDhanHistoricalOptionCoverage(params: DhanHistoricalOpti
   } finally { db.close(); }
 }
 
-export type DhanHistoricalOptionExportGroup = { expiryDate: string; optionType: 'CE'|'PE'; strike: number; month: string; bars: number };
+export type DhanHistoricalOptionExportGroup = { expiryDate: string; optionType: 'CE'|'PE'; strike: number; month: string; bars: number; identityStatus:'verified'|'unverified' };
 
-export function listDhanHistoricalOptionExportGroups(params: DhanHistoricalOptionFilter): DhanHistoricalOptionExportGroup[] {
-  const { conditions, values } = historicalOptionWhere({...params,validatedOnly:true});
+export function listDhanHistoricalOptionExportGroups(params: DhanHistoricalOptionFilter, options:{includeUnverified?:boolean}={}): DhanHistoricalOptionExportGroup[] {
+  const { conditions, values } = historicalOptionWhere({...params,validatedOnly:!options.includeUnverified});
   const db = openDb();
   try {
-    return db.prepare(`SELECT expiry_date AS expiryDate,option_type AS optionType,strike,substr(time,1,7) AS month,COUNT(*) AS bars
+    const identity=options.includeUnverified?`CASE WHEN ${exactContractIdentitySql} THEN 'verified' ELSE 'unverified' END`:`'verified'`;
+    return db.prepare(`SELECT expiry_date AS expiryDate,option_type AS optionType,strike,substr(time,1,7) AS month,
+      ${identity} AS identityStatus,COUNT(*) AS bars
       FROM dhan_historical_option_candles WHERE ${conditions.join(' AND ')}
-      GROUP BY expiry_date,option_type,strike,substr(time,1,7) ORDER BY expiry_date,month,strike,option_type`).all(...values) as unknown as DhanHistoricalOptionExportGroup[];
+      GROUP BY expiry_date,option_type,strike,substr(time,1,7),identityStatus ORDER BY identityStatus,expiry_date,month,strike,option_type`).all(...values) as unknown as DhanHistoricalOptionExportGroup[];
   } finally { db.close(); }
 }
 

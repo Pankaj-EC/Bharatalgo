@@ -5,11 +5,11 @@ import { createHash } from 'node:crypto';
 import { Candle } from '../types/trading';
 import { INSTRUMENT_REGISTRY } from './calculations';
 import { listFnoOptionCoverageRanges, readFnoOptionSeries, writeFnoOptionSeries, writeFnoOptionSeriesSegments } from './fnoTimeSeriesStore';
-import { DhanOptionContract, latestDhanOptionMasterStatus, listDhanHistoricalOptionCoverage, readDhanHistoricalOptionRows, readDhanOptionContracts, recordDhanOptionProbe, storeDhanOptionMasterSnapshot } from './dhanHistoricalOptionStore';
+import { DhanOptionContract, isVerifiedDhanHistoricalOptionRow, latestDhanOptionMasterStatus, listDhanHistoricalOptionCoverage, readDhanHistoricalOptionRows, readDhanOptionContracts, recordDhanOptionProbe, storeDhanOptionMasterSnapshot } from './dhanHistoricalOptionStore';
 import { dhanAtmStrike, dhanOptionStrikeInterval } from './dhanOptionContractUtils';
 import { getDataFilePath } from './dataDirectory';
 import { getIndexOptionTradingSession, getIndexTradingSession } from './nseTradingSessions';
-import { resolveNseIndexOptionExpiry } from './historicalIndexExpiryCalendar';
+import { dhanRollingContractIdentity, resolveNseIndexOptionExpiry } from './historicalIndexExpiryCalendar';
 
 export { dhanAtmStrike, dhanOptionStrikeInterval } from './dhanOptionContractUtils';
 
@@ -657,8 +657,12 @@ export async function probeDhanRollingOptionHistory(symbol: string, date: string
   const current = session();
   const instrument = await resolveDhanInstrument(symbol);
   const endDate = toDateExclusive || new Date(Date.parse(`${date}T00:00:00Z`)+86400000).toISOString().slice(0,10);
+  const resolution=resolveNseIndexOptionExpiry(date,normalizeSymbol(symbol),cycle,expiryStep);
+  const providerExpiry=resolution?.providerCycle&&resolution.providerExpiryCode
+    ?{expiryFlag:resolution.providerCycle==='WEEKLY'?'WEEK' as const:'MONTH' as const,expiryCode:resolution.providerExpiryCode}
+    :{expiryFlag:cycle==='MONTHLY'?'MONTH' as const:'WEEK' as const,expiryCode:dhanRollingExpiryCode(expiryStep)};
   const request = buildDhanRollingOptionRequest({ exchangeSegment:instrument.exchange === 'BSE' ? 'BSE_FNO' : 'NSE_FNO',
-    interval:'1',securityId:instrument.securityId,instrument:'OPTIDX',expiry:{expiryFlag:cycle==='MONTHLY'?'MONTH':'WEEK',expiryCode:dhanRollingExpiryCode(expiryStep)},
+    interval:'1',securityId:instrument.securityId,instrument:'OPTIDX',expiry:providerExpiry,
     strike:'ATM',optionType:'CE',fromDate:date,toDate:endDate });
   if (!current) return { endpoint:'POST /v2/charts/rollingoption',request,status:null,errorCode:null,message:'Dhan credentials are not configured.',candleCount:0,firstTimestamp:null,lastTimestamp:null,ohlcvAvailable:false,sample:null };
   const waitMs = Math.max(0,3000-(Date.now()-lastOptionRequestAt));
@@ -994,7 +998,7 @@ function dhanExpiry(leg: any): { expiryFlag: 'WEEK' | 'MONTH'; expiryCode: 1|2 }
 export function dhanRollingSeriesCacheKey(symbolInput: string, cycle: 'WEEKLY'|'MONTHLY', optionType: 'CE'|'PE', offset: number, expiryStep: 0|1 = 0) {
   const expiry = cycle === 'WEEKLY' ? { expiryFlag:'WEEK',expiryCode:expiryStep } : { expiryFlag:'MONTH',expiryCode:expiryStep };
   const strike = offset === 0 ? 'ATM' : `ATM${offset > 0 ? '+' : ''}${offset}`;
-  return `DHAN_SESSION_V6:${normalizeSymbol(symbolInput)}:${expiry.expiryFlag}:${expiry.expiryCode}:${strike}:${optionType}`;
+  return `DHAN_SESSION_V8:${normalizeSymbol(symbolInput)}:${expiry.expiryFlag}:${expiry.expiryCode}:${strike}:${optionType}`;
 }
 
 export function groupDhanTradingDateRanges(inputDates: readonly string[], maxCalendarDays = 2): Array<{ from: string; to: string; sessions: string[] }> {
@@ -1073,7 +1077,7 @@ export async function fetchDhanExpiredOptionCandles(
   throwIfAborted(signal);
   const apiInterval = SUPPORTED_INTERVALS[interval];
   if (!apiInterval || apiInterval === 'day') throw new Error(`Dhan rolling option endpoint does not support ${interval} candles.`);
-  const expiry = dhanExpiry(leg);
+  const configuredExpiry = dhanExpiry(leg);
   const type = String(leg.optionType || '').toUpperCase();
   if (type !== 'CE' && type !== 'PE') throw new Error('Dhan expired option history requires a CE or PE leg.');
   const normalizedSymbol = normalizeSymbol(symbol);
@@ -1085,7 +1089,7 @@ export async function fetchDhanExpiredOptionCandles(
   // Version the key because earlier cache records were filled using only one
   // of the sessions returned by Dhan's inclusive two-date response.
   const side = type as 'CE'|'PE';
-  const cycle = expiry.expiryFlag === 'WEEK' ? 'WEEKLY' : 'MONTHLY';
+  const cycle = configuredExpiry.expiryFlag === 'WEEK' ? 'WEEKLY' : 'MONTHLY';
   const offsetMatch = strike.match(/^ATM([+-])(\d+)$/);
   const offset = offsetMatch ? Number(offsetMatch[2]) * (offsetMatch[1] === '-' ? -1 : 1) : 0;
   const expiryStep: 0|1 = String(leg.expiryType || '').startsWith('NEXT_') ? 1 : 0;
@@ -1100,9 +1104,17 @@ export async function fetchDhanExpiredOptionCandles(
   // trading session made warm multi-month/year backtests spend most of their
   // preparation time on connection and schema setup.
   const cachedWindow=readFnoOptionSeries(seriesKey,interval,from,to);
-  const normalizedRows=onCandles?readDhanHistoricalOptionRows({underlying:normalizedSymbol,from,to,interval,offsets:[offset],optionTypes:[side],expiryCycle:cycle,expiryStep}):[];
+  const normalizedRows=onCandles?readDhanHistoricalOptionRows({underlying:normalizedSymbol,from,to,interval,offsets:[offset],optionTypes:[side],expiryCycle:cycle,expiryStep})
+    .filter(row=>{
+      if(!isVerifiedDhanHistoricalOptionRow(row))return false;
+      if(row.dataSource!=='dhan-rolling')return true;
+      const expected=resolveNseIndexOptionExpiry(row.time.slice(0,10),normalizedSymbol,cycle,expiryStep);
+      return Boolean(expected&&row.expiryDate===expected.expiryDate);
+    }):[];
   const normalizedCandles:Candle[]=normalizedRows.map(row=>({time:row.time,timestamp:row.timestamp,open:row.open,high:row.high,low:row.low,close:row.close,volume:row.volume,
-    contractSymbol:row.providerContractId||`DHAN_ROLLING:${cycle}:${expiryStep}:${side}:${offset}`,expiryDate:row.expiryDate,strike:row.strike,
+    contractSymbol:row.providerContractId||`DHAN_ROLLING:${cycle}:${expiryStep}:${side}:${offset}`,underlying:row.underlying,optionType:row.optionType,
+    expiryCycle:row.expiryCycle,expiryStep:row.expiryStep??0,atmOffset:row.atmOffset,dataSource:row.dataSource,
+    expiryDate:row.expiryDate,strike:row.strike,
     underlyingSpot:row.underlyingSpot,...(row.impliedVolatilityPercent!==undefined?{iv:row.impliedVolatilityPercent}:{})}));
   const coverageRanges=onCandles
     ? [...listFnoOptionCoverageRanges(seriesKey,interval),...listDhanHistoricalOptionCoverage({underlying:normalizedSymbol,interval,expiryCycle:cycle,expiryStep,optionType:side,atmOffset:offset})]
@@ -1141,8 +1153,12 @@ export async function fetchDhanExpiredOptionCandles(
   const fetchRange=async(range:{from:string;to:string;sessions:string[]})=>{
     throwIfAborted(signal);
     const toDate=range.sessions.length>1?range.to:new Date(Date.parse(`${range.from}T00:00:00Z`)+86400000).toISOString().slice(0,10);
+    const expiryResolution=resolveNseIndexOptionExpiry(range.from,normalizedSymbol,cycle,expiryStep);
+    const providerExpiry=expiryResolution?.providerCycle&&expiryResolution.providerExpiryCode
+      ?{expiryFlag:expiryResolution.providerCycle==='WEEKLY'?'WEEK' as const:'MONTH' as const,expiryCode:expiryResolution.providerExpiryCode}
+      :configuredExpiry;
     const request=buildDhanRollingOptionRequest({exchangeSegment:instrument.exchange==='BSE'?'BSE_FNO':'NSE_FNO',interval:apiInterval,
-      securityId:String(instrument.securityId),instrument:instrument.instrument==='INDEX'?'OPTIDX':'OPTSTK',expiry,strike,optionType:type,
+      securityId:String(instrument.securityId),instrument:instrument.instrument==='INDEX'?'OPTIDX':'OPTSTK',expiry:providerExpiry,strike,optionType:type,
       fromDate:range.from,toDate});
     const key=JSON.stringify(request);
     if(rejectedRollingRequests.has(key))throw new Error('Dhan previously rejected this exact rolling-options request with DH-905 in this server session; duplicate invalid request suppressed.');
@@ -1164,7 +1180,13 @@ export async function fetchDhanExpiredOptionCandles(
       candles:[],diagnostics:{providerTimestamps:0,parsedOhlcvCandles:0,invalidOhlcvRows:0,invalidTimestampRows:0,invalidPriceRows:0,
         invalidVolumeRows:0,inconsistentOhlcRows:0,outOfSessionRows:0,duplicateTimestamps:0,optionalArrayLengthMismatches:[]},
     };
-    const returned=parsed.candles;
+    const returned=parsed.candles.map(candle=>{
+      const sessionDate=candle.time.slice(0,10);
+      const expiryResolution=resolveNseIndexOptionExpiry(sessionDate,normalizedSymbol,cycle,expiryStep);
+      const contractIdentity=dhanRollingContractIdentity({sessionDate,symbol:normalizedSymbol,cycle,expiryStep,optionType:side,atmOffset:offset});
+      return expiryResolution&&contractIdentity?{...candle,contractSymbol:contractIdentity,expiryDate:expiryResolution.expiryDate,
+        underlying:normalizedSymbol,optionType:side,expiryCycle:cycle,expiryStep,atmOffset:offset,dataSource:'dhan-rolling'}:candle;
+    });
     const rangeCandles:Candle[]=[];
     const sessionWrites:Array<{rangeFrom:string;rangeTo:string;candles:Candle[]}>=[];
     for(const date of range.sessions){

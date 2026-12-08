@@ -464,6 +464,13 @@ export interface Candle {
   volume: number;
   /** Provider contract label that produced this candle, when applicable. */
   contractSymbol?: string;
+  /** Exact option tuple metadata from a stored rolling Dhan candle. */
+  underlying?: string;
+  optionType?: 'CE' | 'PE';
+  expiryCycle?: 'WEEKLY' | 'MONTHLY' | 'UNKNOWN';
+  expiryStep?: 0 | 1;
+  atmOffset?: number;
+  dataSource?: string;
   expiryDate?: string;
   strike?: number;
   underlyingSpot?: number;
